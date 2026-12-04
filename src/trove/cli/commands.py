@@ -10,7 +10,9 @@ from pathlib import Path
 import typer
 from rich.table import Table
 
+from trove.core import archive as archive_mod
 from trove.core import cleaner, state
+from trove.core import dedupe as dedupe_mod
 from trove.core.classify import classify_directory
 from trove.core.config import (
     config_from_hardware,
@@ -176,6 +178,65 @@ def _render_scan(result: ScanResult) -> None:
         for special in result.special_dirs[:20]:
             table.add_row(hsize(special.size), special.name, special.path)
         console.print(table)
+
+
+def _restore_manifest(
+    manifest: archive_mod.ArchiveManifest,
+    overwrite: bool,
+    apply: bool,
+    yes: bool,
+    action: str = "restore",
+) -> None:
+    total = manifest.total_size()
+    conflicts = [entry for entry in manifest.entries if Path(entry.original).exists()]
+
+    table = Table(title=f"Restauration {manifest.id} ({manifest.created})")
+    table.add_column("Taille", justify="right")
+    table.add_column("Original")
+    table.add_column("Archive")
+    for entry in manifest.entries:
+        flag = " [red]conflit[/red]" if Path(entry.original).exists() else ""
+        table.add_row(hsize(entry.size), entry.original, f"{entry.archived}{flag}")
+    console.print(table)
+    console.print(f"Total : [bold]{hsize(total)}[/bold] · {len(manifest.entries)} element(s)")
+
+    if conflicts:
+        if overwrite:
+            console.print(
+                f"[yellow]{len(conflicts)} destination(s) existent[/yellow] : "
+                "elles seront envoyees a la corbeille avant restauration."
+            )
+        else:
+            console.print(
+                f"[yellow]{len(conflicts)} destination(s) existent[/yellow] : "
+                "utilise [cyan]--overwrite[/cyan] pour les remplacer."
+            )
+
+    if not apply:
+        console.print(
+            "\n[yellow]Dry-run[/yellow] : rien n'a ete restaure. Relance avec [cyan]--apply[/cyan]."
+        )
+        return
+
+    if conflicts and not overwrite:
+        console.print("[red]Restauration refusee[/red] : utilise --overwrite.")
+        raise typer.Exit(1)
+
+    if not yes and not typer.confirm(f"Restaurer {len(manifest.entries)} element(s) ?"):
+        console.print("Annule.")
+        raise typer.Exit(1)
+
+    done, failures = archive_mod.restore(manifest, overwrite=overwrite)
+    state.record(
+        action,
+        str(archive_mod.session_dir(manifest.dest, manifest.id)),
+        "archive",
+        total,
+        json.dumps({"id": manifest.id, "restored": done}),
+    )
+    console.print(f"[green]{done} element(s) restaures[/green].")
+    for path, reason in failures:
+        console.print(f"[red]Echec[/red] {path} : {reason}")
 
 
 def register(app: typer.Typer) -> None:
@@ -431,5 +492,228 @@ def register(app: typer.Typer) -> None:
                 row.category or "-",
                 hsize(row.size),
                 row.path,
+            )
+        console.print(table)
+
+    @app.command()
+    def dedupe(
+        paths: list[str] | None = typer.Argument(None, help="Dossiers a analyser."),
+        keep: str = typer.Option("oldest", "--keep", help="oldest|newest|shortest|first"),
+        min_bytes: int = typer.Option(1, "--min-bytes", help="Taille minimale (octets)."),
+        prune: bool = typer.Option(
+            True, "--prune/--no-prune", help="Ignorer les dossiers techniques."
+        ),
+        apply: bool = typer.Option(False, "--apply", help="Executer (sinon dry-run)."),
+        yes: bool = typer.Option(False, "--yes", help="Ne pas demander confirmation."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire le plan en JSON."),
+    ) -> None:
+        """Find byte-verified duplicates and propose one keeper per group."""
+        keep = keep.lower()
+        if keep not in dedupe_mod.KEEP_POLICIES:
+            choices = ", ".join(dedupe_mod.KEEP_POLICIES)
+            console.print(f"[red]Politique inconnue[/red] : {keep} (choix: {choices})")
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        roots = _roots_or_default(paths, cfg)
+        if not roots:
+            console.print("[red]Aucun dossier a analyser.[/red]")
+            raise typer.Exit(1)
+
+        report = dedupe_mod.find_duplicates(roots, min_size=min_bytes, prune=prune)
+        if not report.groups:
+            console.print(
+                f"[green]Aucun doublon[/green] ({report.scanned} fichiers analyses, "
+                f"{report.hashed} haches)."
+            )
+            return
+
+        table = Table(title="Doublons verifies (octet par octet)")
+        table.add_column("Taille", justify="right")
+        table.add_column("Copies", justify="right")
+        table.add_column("Economie", justify="right")
+        table.add_column("Garde")
+        table.add_column("Doublons")
+        for group in report.groups[:50]:
+            keeper = dedupe_mod.choose_keeper(group, keep)
+            others = "\n".join(path for path in group.files if path != keeper)
+            table.add_row(
+                hsize(group.size),
+                str(len(group.files) - 1),
+                hsize(group.wasted),
+                keeper,
+                others,
+            )
+        console.print(table)
+        if len(report.groups) > 50:
+            console.print(f"[dim]... {len(report.groups) - 50} groupes supplementaires[/dim]")
+        copies = report.duplicate_files
+        label = "copie" if copies == 1 else "copies"
+        console.print(
+            f"[bold]{copies} {label} en double[/bold] · "
+            f"[bold]{hsize(report.wasted())}[/bold] recuperables · "
+            f"{report.scanned} analyses, {report.hashed} haches "
+            f"({report.errors} erreurs)"
+        )
+
+        if json_out:
+            json_out.write_text(
+                json.dumps(report.to_dict(), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            console.print(f"[green]Plan JSON[/green] : {json_out}")
+
+        if not apply:
+            console.print(
+                "\n[yellow]Dry-run[/yellow] : rien n'a ete touche. "
+                "Relance avec [cyan]--apply[/cyan] pour envoyer les copies a la corbeille."
+            )
+            return
+
+        candidates = dedupe_mod.build_candidates(report.groups, keep)
+        if not yes and not typer.confirm(
+            f"Envoyer {len(candidates)} copies en double a la corbeille ?"
+        ):
+            console.print("Annule.")
+            raise typer.Exit(1)
+
+        done, freed, failures = cleaner.apply(
+            candidates,
+            on_done=lambda candidate: state.record(
+                "dedupe", candidate.path, candidate.category, candidate.size, "doublon verifie"
+            ),
+        )
+        console.print(
+            f"[green]{done} copies envoyees a la corbeille[/green], {hsize(freed)} liberes."
+        )
+        for path, reason in failures:
+            console.print(f"[red]Echec[/red] {path} : {reason}")
+
+    @app.command()
+    def archive(
+        paths: list[str] = typer.Argument(..., help="Fichiers/dossiers a archiver."),
+        dest: str | None = typer.Option(None, "--dest", help="Destination (defaut: config)."),
+        apply: bool = typer.Option(False, "--apply", help="Executer (sinon dry-run)."),
+        yes: bool = typer.Option(False, "--yes", help="Ne pas demander confirmation."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire le plan en JSON."),
+    ) -> None:
+        """Move files/dirs to a reversible archive with a JSON manifest."""
+        cfg = load_config()
+        dest_path = Path(dest or cfg["general"]["archive_dest"]).expanduser()
+        sources = [Path(path).expanduser() for path in paths]
+        items, skipped = archive_mod.plan_sources(sources, dest_path)
+        for path, reason in skipped:
+            console.print(f"[yellow]Ignore[/yellow] {path} : {reason}")
+        if not items:
+            console.print("[red]Rien a archiver.[/red]")
+            raise typer.Exit(1)
+
+        total = sum(size for _source, size in items)
+        table = Table(title=f"Archivage vers {dest_path}")
+        table.add_column("Taille", justify="right")
+        table.add_column("Source")
+        for source, size in items:
+            table.add_row(hsize(size), str(source))
+        console.print(table)
+        console.print(f"Total : [bold]{hsize(total)}[/bold] · {len(items)} element(s)")
+
+        if json_out:
+            payload = {
+                "dest": str(dest_path),
+                "items": [{"path": str(source), "size": size} for source, size in items],
+            }
+            json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            console.print(f"[green]Plan JSON[/green] : {json_out}")
+
+        if not apply:
+            console.print(
+                "\n[yellow]Dry-run[/yellow] : rien n'a ete deplace. "
+                "Relance avec [cyan]--apply[/cyan]."
+            )
+            return
+
+        if not yes and not typer.confirm(f"Archiver {len(items)} element(s) vers {dest_path} ?"):
+            console.print("Annule.")
+            raise typer.Exit(1)
+
+        manifest, failures = archive_mod.archive_items(items, dest_path)
+        if manifest.entries:
+            state.record(
+                "archive",
+                str(archive_mod.session_dir(manifest.dest, manifest.id)),
+                "archive",
+                manifest.total_size(),
+                json.dumps(
+                    {"id": manifest.id, "files": len(manifest.entries), "dest": manifest.dest}
+                ),
+            )
+            console.print(
+                f"[green]{len(manifest.entries)} element(s) archives[/green] dans "
+                f"{archive_mod.session_dir(manifest.dest, manifest.id)}"
+            )
+            console.print(
+                f"Session : [bold]{manifest.id}[/bold] · restaurer : "
+                f"[cyan]trove restore {manifest.id} --apply[/cyan]"
+            )
+        for path, reason in failures:
+            console.print(f"[red]Echec[/red] {path} : {reason}")
+        if not manifest.entries:
+            raise typer.Exit(1)
+
+    @app.command()
+    def restore(
+        session: str = typer.Argument("latest", help="ID de session ou 'latest'."),
+        overwrite: bool = typer.Option(
+            False, "--overwrite", help="Remplacer les fichiers existants (corbeille)."
+        ),
+        apply: bool = typer.Option(False, "--apply", help="Executer (sinon dry-run)."),
+        yes: bool = typer.Option(False, "--yes", help="Ne pas demander confirmation."),
+    ) -> None:
+        """Restore an archive session back to its original paths."""
+        manifest = (
+            archive_mod.latest_manifest()
+            if session in (None, "latest")
+            else archive_mod.load_manifest(session)
+        )
+        if manifest is None:
+            console.print(f"[red]Session introuvable[/red] : {session}")
+            raise typer.Exit(1)
+        _restore_manifest(manifest, overwrite, apply, yes)
+
+    @app.command()
+    def undo(
+        overwrite: bool = typer.Option(
+            False, "--overwrite", help="Remplacer les fichiers existants (corbeille)."
+        ),
+        apply: bool = typer.Option(False, "--apply", help="Executer (sinon dry-run)."),
+        yes: bool = typer.Option(False, "--yes", help="Ne pas demander confirmation."),
+    ) -> None:
+        """Reverse the most recent archive session."""
+        manifest = archive_mod.latest_manifest()
+        if manifest is None:
+            console.print("[yellow]Rien a annuler (aucune session d'archive).[/yellow]")
+            return
+        _restore_manifest(manifest, overwrite, apply, yes, action="undo")
+
+    @app.command()
+    def archives(limit: int = typer.Option(20, "--limit", help="Nombre de sessions.")) -> None:
+        """List reversible archive sessions."""
+        items = archive_mod.list_manifests()
+        if not items:
+            console.print("[yellow]Aucune session d'archive_mod.[/yellow]")
+            return
+        table = Table(title="Sessions d'archive")
+        table.add_column("Date")
+        table.add_column("ID")
+        table.add_column("Elements", justify="right")
+        table.add_column("Taille", justify="right")
+        table.add_column("Destination")
+        for manifest in items[:limit]:
+            table.add_row(
+                manifest.created,
+                manifest.id,
+                str(len(manifest.entries)),
+                hsize(manifest.total_size()),
+                manifest.dest,
             )
         console.print(table)

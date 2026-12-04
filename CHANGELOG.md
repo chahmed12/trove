@@ -23,6 +23,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `trove history` — show past actions from the SQLite audit log.
 - Safety layer: dry-run default, dangerous-path guard, injected trash for testing.
 
+### Milestone M2 — byte-verified dedupe & reversible archive
+- `trove dedupe` — groups files by size, then confirms every candidate with a full
+  content hash (BLAKE3 when the `files` extra is installed, SHA-256 otherwise);
+  skips empty files, symlinks and hardlinks; `--keep oldest|newest|shortest|first`.
+  Dry-run by default, copies go to the OS trash only on `--apply`.
+- `trove archive` — moves files/dirs into
+  `trove-archive/<session-id>/NNNN_name` and writes a JSON manifest both in the
+  user data dir and inside the session folder.
+- `trove restore [ID|latest]` / `trove undo` — replay a manifest in reverse,
+  optionally trashing conflicting destinations with `--overwrite`, then clean up
+  the manifest and session folder.
+- `trove archives` — list reversible sessions with size and destination.
+- Safety: destination/source/data-dir conflicts and dangerous paths are skipped;
+  every session is audited (`archive` / `restore` / `undo`).
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or

@@ -59,6 +59,12 @@ uv sync --extra dev
 trove doctor            # detect CPU/GPU/RAM/tools, recommend a profile
 trove setup             # write an adapted config.toml
 trove models            # see recommended local models + OCR languages
+
+trove scan ~/Downloads               # read-only inventory
+trove clean ~/Downloads              # propose regenerable caches (dry-run)
+trove dedupe ~/Downloads             # byte-verified duplicates (dry-run)
+trove archive ~/Downloads/old.zip --dest D:/Archive --apply
+trove undo                           # reverse the last archive session
 ```
 
 ## Hardware-aware, not machine-specific
@@ -84,8 +90,8 @@ tested with mocked probes across Windows, macOS and Linux.
 | Milestone | Ships |
 | --- | --- |
 | **M0** | packaging + hardware detection + `doctor` / `setup` / `models` + CI |
-| M1 | `scan` · `classify` · `clean` |
-| M2 | `dedupe` (byte-verified) · `archive` / `restore` / `undo` |
+| **M1** | `scan` · `classify` · `clean` |
+| **M2** | `dedupe` (byte-verified) · `archive` / `restore` / `undo` |
 | M3 | `ocr` Arabic/French/English + `models` |
 | M4 | `organize` — relationship graph + embeddings, with a review screen |
 | M5 | `revise` — flashcards & quizzes via local LLM |

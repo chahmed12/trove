@@ -101,3 +101,82 @@ def test_history_empty(monkeypatch):
     result = runner.invoke(app, ["history"])
     assert result.exit_code == 0
     assert "Aucune action" in result.stdout
+
+
+def _duplicates(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"same")
+    (tmp_path / "b.txt").write_bytes(b"same")
+
+
+def test_dedupe_dry_run(tmp_path):
+    _duplicates(tmp_path)
+    result = runner.invoke(app, ["dedupe", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Dry-run" in result.stdout
+    assert (tmp_path / "a.txt").exists()
+    assert (tmp_path / "b.txt").exists()
+
+
+def test_dedupe_apply_yes(tmp_path, monkeypatch):
+    _duplicates(tmp_path)
+    captured: dict[str, int] = {}
+
+    def fake_apply(candidates, trash=None, on_done=None):
+        captured["count"] = len(candidates)
+        if on_done is not None:
+            for candidate in candidates:
+                on_done(candidate)
+        return len(candidates), sum(c.size for c in candidates), []
+
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    monkeypatch.setattr(cli_commands.cleaner, "apply", fake_apply)
+    result = runner.invoke(app, ["dedupe", str(tmp_path), "--apply", "--yes"])
+    assert result.exit_code == 0
+    assert "corbeille" in result.stdout
+    assert captured["count"] == 1
+
+
+def test_archive_dry_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_bytes(b"x")
+    result = runner.invoke(app, ["archive", str(source), "--dest", str(tmp_path / "vault")])
+    assert result.exit_code == 0
+    assert "Dry-run" in result.stdout
+    assert source.exists()
+
+
+def test_archive_apply_then_undo(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_bytes(b"payload")
+    dest = tmp_path / "vault"
+
+    result = runner.invoke(app, ["archive", str(source), "--dest", str(dest), "--apply", "--yes"])
+    assert result.exit_code == 0, result.stdout
+    assert not source.exists()
+
+    listing = runner.invoke(app, ["archives"])
+    assert listing.exit_code == 0
+    assert "Sessions d'archive" in listing.stdout
+
+    undo = runner.invoke(app, ["undo", "--apply", "--yes"])
+    assert undo.exit_code == 0, undo.stdout
+    assert source.read_bytes() == b"payload"
+
+
+def test_archives_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+    result = runner.invoke(app, ["archives"])
+    assert result.exit_code == 0
+    assert "Aucune session" in result.stdout
+
+
+def test_restore_unknown_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+    result = runner.invoke(app, ["restore", "nope"])
+    assert result.exit_code == 1
+    assert "introuvable" in result.stdout
