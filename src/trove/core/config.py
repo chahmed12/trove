@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
-import tomllib
 from platformdirs import user_config_dir, user_data_dir
+
+if sys.version_info >= (3, 11):  # pragma: no cover - version gate
+    import tomllib
+else:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib
 
 from trove.core.environment import EnvironmentReport
 from trove.core.profiles import Profile

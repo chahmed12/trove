@@ -14,4 +14,28 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - TOML configuration load/save and hardware-derived config.
 - Pytest suite with mocked hardware probes; GitHub Actions CI (Win/macOS/Linux).
 
+### Milestone M1 — inventory & cleanup (dry-run first)
+- `trove scan` — read-only inventory: sizes, categories, top extensions, big files,
+  technical dirs (`node_modules`, caches), disk headroom; optional JSON report.
+- `trove classify` — type-based buckets with sample filenames; optional JSON.
+- `trove clean` — finds regenerable caches/build dirs, proposes a plan, and only
+  moves to the OS trash on `--apply` (`--yes` for automation). Records an audit log.
+- `trove history` — show past actions from the SQLite audit log.
+- Safety layer: dry-run default, dangerous-path guard, injected trash for testing.
+
+### Added — terminal experience
+- Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
+  terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or
+  `TROVE_NO_BANNER`.
+- UTF-8 safe output on Windows: streams and console code page switched to UTF-8
+  so Arabic/French filenames render without crashing; regression-tested.
+
+### Docs
+- README: centered `trove` vault logo (gold→orange SVG) plus CI, Python,
+  license and code-style badges.
+
+### Fixed
+- Python 3.10 support: `tomllib` (3.11+) now has a `tomli` fallback so the
+  CI matrix for 3.10 no longer fails on import.
+
 [Unreleased]: https://github.com/chahmed12/trove/commits/main

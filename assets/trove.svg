@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="trove-title">
+  <title id="trove-title">trove</title>
+  <defs>
+    <linearGradient id="rim" x1="40" y1="28" x2="216" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD666"/>
+      <stop offset="1" stop-color="#FF7043"/>
+    </linearGradient>
+    <linearGradient id="face" x1="40" y1="28" x2="216" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD666" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#FF7043" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="84" y1="84" x2="172" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFD666"/>
+      <stop offset="1" stop-color="#FF7043"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="26" y="26" width="204" height="204" rx="54" fill="url(#face)" stroke="url(#rim)" stroke-width="10"/>
+  <rect x="44" y="44" width="168" height="168" rx="40" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.5"/>
+
+  <g fill="url(#rim)">
+    <circle cx="64" cy="64" r="5"/>
+    <circle cx="192" cy="64" r="5"/>
+    <circle cx="64" cy="192" r="5"/>
+    <circle cx="192" cy="192" r="5"/>
+  </g>
+
+  <g stroke="url(#mark)" stroke-width="22" stroke-linecap="round" fill="none">
+    <path d="M84 92 H172"/>
+    <path d="M128 92 V150"/>
+  </g>
+
+  <circle cx="128" cy="172" r="16" fill="none" stroke="url(#mark)" stroke-width="8"/>
+  <circle cx="128" cy="172" r="4.5" fill="url(#mark)"/>
+</svg>

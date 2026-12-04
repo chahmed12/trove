@@ -1,4 +1,15 @@
-# trove
+<p align="center">
+  <img src="assets/trove.svg" width="112" alt="trove logo">
+</p>
+
+<h1 align="center">trove</h1>
+
+<p align="center">
+  <a href="https://github.com/chahmed12/trove/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/chahmed12/trove/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green">
+  <img alt="Code style: ruff" src="https://img.shields.io/badge/style-ruff-000000">
+</p>
 
 **Your files' local vault: triage, dedupe, reversible archive, multilingual OCR and AI study — 100% on your machine, no cloud.**
 

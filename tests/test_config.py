@@ -24,7 +24,12 @@ def test_roundtrip(tmp_path):
 
 
 def test_dumps_is_valid_toml(tmp_path):
-    import tomllib
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # pragma: no cover - Python 3.10 fallback
+        import tomli as tomllib
 
     text = dumps_config(default_config())
     parsed = tomllib.loads(text)
