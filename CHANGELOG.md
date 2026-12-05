@@ -68,6 +68,20 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `--max-files`, `--min-cluster`, `--model`, `--lexical` and `--json`.
 - The audit log records each organize session.
 
+### Milestone M5 — revise (flashcards & quizzes from local LLM)
+- `trove revise <file|dir>` — reads the same text formats as `organize` and asks a
+  local Ollama chat model (`ai.chat_model`, overridable with `--model`) for
+  flashcards and multiple-choice questions grounded in each document.
+- Safe parsing: JSON-only prompts, tolerant extraction of fenced JSON, validation
+  and de-duplication of cards/questions, per-document warnings, and a clear error
+  with `ollama serve` / `trove models` hints when the backend is unavailable.
+- `--cards` (per document, default 5), `--quiz` (0 = off), `--lang auto|fr|ar|en`,
+  `--recursive/--no-recursive`, `--max-files` (default 20).
+- Prints Markdown to stdout or writes it with `--out`; `--json` writes a structured
+  deck (model, sources, counts, warnings). Each run is recorded in the audit log.
+- No cloud calls and no document data is sent anywhere except the configured local
+  Ollama host.
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or

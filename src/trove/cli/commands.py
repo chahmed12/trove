@@ -15,6 +15,7 @@ from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
 from trove.core import ocr as ocr_mod
 from trove.core import organize as organize_mod
+from trove.core import revise as revise_mod
 from trove.core.classify import classify_directory
 from trove.core.config import (
     config_from_hardware,
@@ -965,4 +966,129 @@ def register(app: typer.Typer) -> None:
         console.print(
             f"Session : [bold]{manifest.id}[/bold] · annuler : "
             f"[cyan]trove restore {manifest.id} --apply[/cyan]"
+        )
+
+    @app.command()
+    def revise(
+        paths: list[str] = typer.Argument(..., help="Fichiers/dossiers a reviser."),
+        cards: int = typer.Option(revise_mod.DEFAULT_CARDS, "--cards", help="Cartes par document."),
+        quiz: int = typer.Option(
+            revise_mod.DEFAULT_QUIZ, "--quiz", help="Questions QCM par document (0 = aucune)."
+        ),
+        lang: str = typer.Option("auto", "--lang", help="Langue: auto|fr|ar|en."),
+        model: str = typer.Option("", "--model", help="Modele de chat (defaut: config)."),
+        recursive: bool = typer.Option(
+            True, "--recursive/--no-recursive", help="Parcourir les sous-dossiers."
+        ),
+        max_files: int = typer.Option(
+            revise_mod.DEFAULT_MAX_FILES, "--max-files", help="Nombre max de documents."
+        ),
+        out: Path | None = typer.Option(None, "--out", help="Ecrire le deck Markdown."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire le deck JSON."),
+    ) -> None:
+        """Generate flashcards and quizzes from local documents with Ollama."""
+        lang = lang.lower()
+        if cards < 1 or cards > revise_mod.MAX_CARDS:
+            console.print(
+                f"[red]--cards invalide[/red] : 1 a {revise_mod.MAX_CARDS} cartes par document."
+            )
+            raise typer.Exit(1)
+        if quiz < 0 or quiz > revise_mod.MAX_QUIZ:
+            console.print(
+                f"[red]--quiz invalide[/red] : 0 a {revise_mod.MAX_QUIZ} questions par document."
+            )
+            raise typer.Exit(1)
+        if max_files < 1:
+            console.print("[red]--max-files doit etre >= 1.[/red]")
+            raise typer.Exit(1)
+        if lang not in revise_mod.LANGUAGES:
+            console.print(f"[red]Langue inconnue[/red] : {lang} (choix: auto, fr, ar, en)")
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        documents, warnings = revise_mod.collect_sources(
+            paths, recursive=recursive, max_files=max_files
+        )
+        for warning in warnings:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if not documents:
+            console.print("[red]Aucun document texte a reviser.[/red]")
+            raise typer.Exit(1)
+
+        chat_model = model or str(cfg["ai"]["chat_model"])
+        suffix = f" · {quiz} question(s)/doc" if quiz else ""
+        console.print(
+            f"Revision avec [cyan]{chat_model}[/cyan] · {len(documents)} document(s) · "
+            f"{cards} carte(s)/doc{suffix}"
+        )
+
+        try:
+            deck = revise_mod.revise_documents(
+                documents,
+                model=chat_model,
+                host=str(cfg["ai"]["host"]),
+                cards=cards,
+                quiz=quiz,
+                lang=lang,
+            )
+        except revise_mod.ReviseError as exc:
+            console.print(f"[red]Generation impossible[/red] : {exc}")
+            console.print(
+                "Verifie qu'Ollama tourne ([cyan]ollama serve[/cyan]) et que le modele "
+                "est present ([cyan]trove models[/cyan])."
+            )
+            raise typer.Exit(1) from None
+
+        for warning in deck.warnings:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if not deck.cards and not deck.quiz:
+            console.print("[red]Aucun contenu genere.[/red]")
+            raise typer.Exit(1)
+
+        markdown = revise_mod.render_markdown(deck)
+        if out is not None:
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(markdown, encoding="utf-8")
+            except OSError as exc:
+                console.print(f"[red]Ecriture impossible[/red] : {exc}")
+                raise typer.Exit(1) from None
+            console.print(f"[green]Deck Markdown[/green] : {out}")
+        else:
+            console.print(markdown, markup=False)
+
+        if json_out is not None:
+            try:
+                json_out.parent.mkdir(parents=True, exist_ok=True)
+                json_out.write_text(
+                    json.dumps(deck.to_dict(), indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                console.print(f"[red]Ecriture impossible[/red] : {exc}")
+                raise typer.Exit(1) from None
+            console.print(f"[green]Deck JSON[/green] : {json_out}")
+
+        state.record(
+            "revise",
+            str(out or json_out or documents[0].path),
+            "revise",
+            sum(len(document.text) for document in documents),
+            json.dumps(
+                {
+                    "model": deck.model,
+                    "documents": len(documents),
+                    "cards": len(deck.cards),
+                    "quiz": len(deck.quiz),
+                    "lang": lang,
+                }
+            ),
+        )
+        source_count = len(
+            {card.source for card in deck.cards} | {item.source for item in deck.quiz}
+        )
+        console.print(
+            f"[green]{len(deck.cards)} carte(s)[/green]"
+            + (f" · [green]{len(deck.quiz)} question(s)[/green]" if deck.quiz else "")
+            + f" · {source_count} source(s)"
         )

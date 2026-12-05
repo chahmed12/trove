@@ -556,3 +556,126 @@ def test_history_renders_recorded_action(isolated_config, isolated_data):
     assert result.exit_code == 0
     assert "archive" in result.stdout
     assert "/x/a.txt" in result.stdout
+
+
+def _patch_revise(monkeypatch, payload=None):
+    body = payload or json.dumps(
+        {
+            "cards": [{"question": "Qu'est-ce que la mitose ?", "answer": "Une division."}],
+            "quiz": [
+                {
+                    "question": "Combien de phases ?",
+                    "choices": ["2", "4", "8"],
+                    "answer": 1,
+                    "explanation": "Quatre phases.",
+                }
+            ],
+        }
+    )
+
+    def fake_chat(messages, model, host, timeout):
+        return body
+
+    monkeypatch.setattr(cli_commands.revise_mod, "ollama_chat", fake_chat)
+
+
+def test_revise_prints_markdown(tmp_path, monkeypatch, isolated_config):
+    (tmp_path / "cours.txt").write_text("La mitose divise une cellule.", encoding="utf-8")
+    _patch_revise(monkeypatch)
+    monkeypatch.setattr(cli_commands, "load_config", lambda: isolated_config)
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    result = runner.invoke(
+        app, ["revise", str(tmp_path), "--cards", "2", "--quiz", "1", "--model", "custom-chat"]
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "## Cartes" in result.stdout
+    assert "Qu'est-ce que la mitose" in result.stdout
+    assert "## Quiz" in result.stdout
+    assert "custom-chat" in result.stdout
+
+
+def test_revise_writes_markdown_and_json(tmp_path, monkeypatch, isolated_config, capture_audit):
+    (tmp_path / "cours.txt").write_text("La mitose divise une cellule.", encoding="utf-8")
+    _patch_revise(monkeypatch)
+    out = tmp_path / "deck.md"
+    js = tmp_path / "deck.json"
+    result = runner.invoke(
+        app,
+        [
+            "revise",
+            str(tmp_path),
+            "--out",
+            str(out),
+            "--json",
+            str(js),
+            "--cards",
+            "1",
+            "--quiz",
+            "1",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "## Cartes" in out.read_text(encoding="utf-8")
+    payload = json.loads(js.read_text(encoding="utf-8"))
+    assert payload["counts"] == {"cards": 1, "quiz": 1}
+    assert payload["cards"][0]["source"].endswith("cours.txt")
+    assert capture_audit[-1]["action"] == "revise"
+    detail = json.loads(capture_audit[-1]["detail"])
+    assert detail["cards"] == 1 and detail["quiz"] == 1
+
+
+def test_revise_passes_language_and_quiz_options(tmp_path, monkeypatch, isolated_config):
+    (tmp_path / "cours.txt").write_text("La mitose divise une cellule.", encoding="utf-8")
+    seen: list[str] = []
+
+    def fake_chat(messages, model, host, timeout):
+        seen.append(messages[0]["content"] + "\n" + messages[1]["content"])
+        return json.dumps({"cards": [{"question": "Q", "answer": "A"}]})
+
+    monkeypatch.setattr(cli_commands.revise_mod, "ollama_chat", fake_chat)
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    result = runner.invoke(
+        app, ["revise", str(tmp_path), "--lang", "ar", "--quiz", "1", "--cards", "3"]
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "Arabic" in seen[0]
+    assert "multiple-choice" in seen[0]
+    assert "exactly 3 flashcard" in seen[0]
+
+
+def test_revise_no_documents(tmp_path, isolated_config):
+    result = runner.invoke(app, ["revise", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Aucun document texte" in result.stdout
+
+
+def test_revise_missing_path_warns(tmp_path, isolated_config):
+    result = runner.invoke(app, ["revise", str(tmp_path / "absent")])
+    assert result.exit_code == 1
+    assert "Introuvable" in result.stdout
+
+
+def test_revise_invalid_options(tmp_path, isolated_config):
+    for args in (["--cards", "0"], ["--quiz", "99"], ["--lang", "xx"], ["--max-files", "0"]):
+        result = runner.invoke(app, ["revise", str(tmp_path), *args])
+        assert result.exit_code == 1, (args, result.stdout)
+
+
+def test_revise_ollama_unavailable(tmp_path, monkeypatch, isolated_config):
+    (tmp_path / "cours.txt").write_text("La mitose.", encoding="utf-8")
+
+    def boom(messages, model, host, timeout):
+        raise cli_commands.revise_mod.ChatUnavailable("down")
+
+    monkeypatch.setattr(cli_commands.revise_mod, "ollama_chat", boom)
+    result = runner.invoke(app, ["revise", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "ollama serve" in result.stdout
+
+
+def test_revise_garbage_json_fails(tmp_path, monkeypatch, isolated_config):
+    (tmp_path / "cours.txt").write_text("La mitose.", encoding="utf-8")
+    _patch_revise(monkeypatch, payload="not json")
+    result = runner.invoke(app, ["revise", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Aucun contenu exploitable" in result.stdout
