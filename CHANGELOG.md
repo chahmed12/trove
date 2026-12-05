@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this
 project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-05
 
 ### Added
 - Project bootstrap: packaging (`uv`/hatchling), `trove` entry point, MIT license.
@@ -101,6 +101,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - No cloud calls: indexing and answering only talk to the configured local
   Ollama host.
 
+### Milestone M7 — TUI polish, HTML report, docs, v1.0
+- `trove status` — one-screen dashboard for config values, local RAG index,
+  detected tools and the five most recent audit entries.
+- `trove report` — writes a self-contained HTML report combining the scan,
+  environment/tools, index state and recent activity; inline CSS, no scripts,
+  escaped filenames, `--out`, `--open` and the usual `--big-mb`/`--prune`
+  options. Each generated report is recorded in the audit log.
+- Documentation set under `docs/`: guide, full command reference, configuration
+  and profiles, safety model and troubleshooting, linked from the README.
+- Version bumped to **1.0.0**.
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or
@@ -116,4 +127,4 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Python 3.10 support: `tomllib` (3.11+) now has a `tomli` fallback so the
   CI matrix for 3.10 no longer fails on import.
 
-[Unreleased]: https://github.com/chahmed12/trove/commits/main
+[1.0.0]: https://github.com/chahmed12/trove/releases/tag/v1.0.0

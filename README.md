@@ -59,8 +59,10 @@ uv sync --extra dev
 trove doctor            # detect CPU/GPU/RAM/tools, recommend a profile
 trove setup             # write an adapted config.toml
 trove models            # see recommended local models + OCR languages
+trove status            # one-screen dashboard: config, index, tools, history
 
 trove scan ~/Downloads               # read-only inventory
+trove report ~/Downloads             # standalone HTML report (no scripts)
 trove clean ~/Downloads              # propose regenerable caches (dry-run)
 trove dedupe ~/Downloads             # byte-verified duplicates (dry-run)
 trove archive ~/Downloads/old.zip --dest D:/Archive --apply
@@ -75,6 +77,14 @@ trove revise ~/Documents --quiz 3    # flashcards + quiz via local Ollama
 trove index ~/Documents              # build/update the local retrieval index
 trove ask "Que dit mon cours ?"      # cited answer from indexed documents
 ```
+
+## Documentation
+
+- [Guide and command map](docs/index.md)
+- [All commands and options](docs/commands.md)
+- [Configuration and profiles](docs/configuration.md)
+- [Safety model](docs/safety.md)
+- [Troubleshooting](docs/troubleshooting.md)
 
 ## Hardware-aware, not machine-specific
 
@@ -105,7 +115,7 @@ tested with mocked probes across Windows, macOS and Linux.
 | M4 | `organize` — relationship graph + embeddings, with a review screen |
 | M5 | `revise` — flashcards & quizzes via local LLM |
 | **M6** | `index` · `ask` — local RAG with citations |
-| M7 | TUI polish · HTML report · docs · v1.0 |
+| **M7** | `status` · `report` (HTML) · docs · v1.0 |
 
 ## Philosophy
 

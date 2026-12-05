@@ -5,18 +5,21 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import webbrowser
 from pathlib import Path
 
 import typer
 from rich.markup import escape
 from rich.table import Table
 
+from trove import __version__
 from trove.core import archive as archive_mod
 from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
 from trove.core import index as index_mod
 from trove.core import ocr as ocr_mod
 from trove.core import organize as organize_mod
+from trove.core import report as report_mod
 from trove.core import revise as revise_mod
 from trove.core.classify import classify_directory
 from trove.core.config import (
@@ -321,6 +324,62 @@ def register(app: typer.Typer) -> None:
         console.print(f"\nConfig : {config_path()} (profil actuel : {cfg['hardware']['profile']})")
 
     @app.command()
+    def status() -> None:
+        """One-screen overview: config, local index, tools and recent actions."""
+        cfg = load_config()
+        env_report = detect_environment()
+        info = index_mod.index_info()
+        recent = state.recent(5)
+
+        console.print(
+            f"\n[bold]trove[/bold] [cyan]v{__version__}[/cyan] · "
+            f"profil [bold]{cfg['hardware']['profile']}[/bold]"
+        )
+        config_table = Table(title="Configuration")
+        config_table.add_column("Cle")
+        config_table.add_column("Valeur")
+        config_table.add_row("Config", str(config_path()))
+        config_table.add_row("Racines", ", ".join(str(item) for item in cfg["general"]["roots"]))
+        config_table.add_row("Archive", str(cfg["general"]["archive_dest"]))
+        config_table.add_row("Ollama", str(cfg["ai"]["host"]))
+        config_table.add_row("Embeddings", str(cfg["ai"]["embed_model"]))
+        config_table.add_row("Chat", str(cfg["ai"]["chat_model"]))
+        console.print(config_table)
+
+        index_table = Table(title="Index local (RAG)")
+        index_table.add_column("Etat")
+        index_table.add_column("Valeur")
+        index_table.add_row("Chemin", info.path)
+        if info.exists:
+            index_table.add_row("Documents", str(info.documents))
+            index_table.add_row("Blocs", str(info.chunks))
+            index_table.add_row("Modele", info.model or "inconnu")
+            index_table.add_row("Construit", info.built_at or "inconnu")
+        else:
+            index_table.add_row("Etat", "aucun index - lance trove index <dossier>")
+        console.print(index_table)
+
+        tools_table = Table(title="Outils")
+        tools_table.add_column("Outil")
+        tools_table.add_column("Etat")
+        tools_table.add_column("Note")
+        for tool in env_report.tools:
+            state_text = "[green]installe[/green]" if tool.found else "[yellow]absent[/yellow]"
+            tools_table.add_row(escape(tool.name), state_text, escape(tool.note or ""))
+        console.print(tools_table)
+
+        if recent:
+            history_table = Table(title="Activite recente")
+            history_table.add_column("Date")
+            history_table.add_column("Action")
+            history_table.add_column("Chemin")
+            for action in recent:
+                history_table.add_row(action.ts, action.action, escape(action.path))
+            console.print(history_table)
+        else:
+            console.print("[dim]Aucune action enregistree.[/dim]")
+
+    @app.command()
     def scan(
         paths: list[str] | None = typer.Argument(None, help="Dossiers a scanner."),
         big_mb: float = typer.Option(100.0, "--big-mb", help="Seuil gros fichiers (Mo)."),
@@ -343,6 +402,60 @@ def register(app: typer.Typer) -> None:
                 encoding="utf-8",
             )
             console.print(f"\n[green]Rapport JSON[/green] : {json_out}")
+
+    @app.command()
+    def report(
+        paths: list[str] | None = typer.Argument(None, help="Dossiers a scanner."),
+        out: Path = typer.Option(
+            Path("trove-report.html"), "--out", help="Fichier HTML de sortie."
+        ),
+        big_mb: float = typer.Option(100.0, "--big-mb", help="Seuil gros fichiers (Mo)."),
+        prune: bool = typer.Option(
+            True, "--prune/--no-prune", help="Ignorer les dossiers techniques."
+        ),
+        open_browser: bool = typer.Option(
+            False, "--open", help="Ouvrir le rapport dans le navigateur."
+        ),
+    ) -> None:
+        """Write a standalone HTML report of the scan and the local AI state."""
+        cfg = load_config()
+        roots = _roots_or_default(paths, cfg)
+        if not roots:
+            console.print("[red]Aucun dossier a scanner.[/red]")
+            raise typer.Exit(1)
+        result = scan_roots(roots, big_threshold=int(big_mb * 1024 * 1024), prune=prune)
+        env_report = detect_environment()
+        info = index_mod.index_info()
+        page = report_mod.render_html(
+            result,
+            version=__version__,
+            environment=env_report,
+            index=info,
+            history=state.recent(10),
+            profile=str(cfg["hardware"]["profile"]),
+        )
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(page, encoding="utf-8")
+        except OSError as exc:
+            console.print(f"[red]Ecriture impossible[/red] : {exc}")
+            raise typer.Exit(1) from None
+
+        console.print(
+            f"[green]Rapport HTML[/green] : {out} "
+            f"({result.total_files} fichiers, {report_mod.human_size(result.total_size)})"
+        )
+        state.record(
+            "report",
+            str(out),
+            "report",
+            len(page.encode("utf-8")),
+            json.dumps({"files": result.total_files, "index": info.exists}),
+        )
+        if open_browser:
+            opened = webbrowser.open(out.resolve().as_uri())
+            if not opened:
+                console.print("[yellow]Navigateur indisponible.[/yellow]")
 
     @app.command()
     def classify(
