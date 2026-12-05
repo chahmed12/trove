@@ -68,6 +68,21 @@ def test_archive_and_restore_roundtrip(tmp_path, manifest_store):
     assert archive_module.list_manifests() == []
 
 
+def test_restore_twice_is_idempotent(tmp_path, manifest_store):
+    original = _file(tmp_path / "src" / "a.txt", b"payload")
+    dest = tmp_path / "vault"
+    items, _ = archive_module.plan_sources([original], dest)
+    manifest, _ = archive_module.archive_items(items, dest)
+
+    done, failures = archive_module.restore(manifest)
+    assert done == 1 and not failures
+
+    done_again, failures_again = archive_module.restore(manifest)
+    assert done_again == 0
+    assert failures_again == []
+    assert original.read_bytes() == b"payload"
+
+
 def test_restore_conflict_without_overwrite(tmp_path, manifest_store):
     original = _file(tmp_path / "src" / "a.txt", b"old")
     dest = tmp_path / "vault"

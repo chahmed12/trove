@@ -183,6 +183,10 @@ def _render_scan(result: ScanResult) -> None:
         console.print(table)
 
 
+def _is_restore_conflict(entry: archive_mod.ArchiveEntry) -> bool:
+    return Path(entry.original).exists() and Path(entry.archived).exists()
+
+
 def _restore_manifest(
     manifest: archive_mod.ArchiveManifest,
     overwrite: bool,
@@ -191,14 +195,14 @@ def _restore_manifest(
     action: str = "restore",
 ) -> None:
     total = manifest.total_size()
-    conflicts = [entry for entry in manifest.entries if Path(entry.original).exists()]
+    conflicts = [entry for entry in manifest.entries if _is_restore_conflict(entry)]
 
     table = Table(title=f"Restauration {manifest.id} ({manifest.created})")
     table.add_column("Taille", justify="right")
     table.add_column("Original")
     table.add_column("Archive")
     for entry in manifest.entries:
-        flag = " [red]conflit[/red]" if Path(entry.original).exists() else ""
+        flag = " [red]conflit[/red]" if _is_restore_conflict(entry) else ""
         table.add_row(hsize(entry.size), entry.original, f"{entry.archived}{flag}")
     console.print(table)
     console.print(f"Total : [bold]{hsize(total)}[/bold] · {len(manifest.entries)} element(s)")
@@ -709,7 +713,7 @@ def register(app: typer.Typer) -> None:
         """List reversible archive sessions."""
         items = archive_mod.list_manifests()
         if not items:
-            console.print("[yellow]Aucune session d'archive_mod.[/yellow]")
+            console.print("[yellow]Aucune session d'archive.[/yellow]")
             return
         table = Table(title="Sessions d'archive")
         table.add_column("Date")

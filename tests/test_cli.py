@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+from pathlib import Path
 
 from typer.testing import CliRunner
 
@@ -174,7 +176,32 @@ def test_archives_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
     result = runner.invoke(app, ["archives"])
     assert result.exit_code == 0
-    assert "Aucune session" in result.stdout
+    assert "Aucune session d'archive." in result.stdout
+
+
+def test_restore_dry_run_ignores_already_restored(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    first = tmp_path / "src" / "a.txt"
+    second = tmp_path / "src" / "b.txt"
+    first.parent.mkdir()
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    dest = tmp_path / "vault"
+    result = runner.invoke(
+        app, ["archive", str(first), str(second), "--dest", str(dest), "--apply", "--yes"]
+    )
+    assert result.exit_code == 0, result.stdout
+
+    manifest = cli_commands.archive_mod.latest_manifest()
+    entry_a = next(entry for entry in manifest.entries if entry.original.endswith("a.txt"))
+    shutil.move(entry_a.archived, entry_a.original)
+    entry_b = next(entry for entry in manifest.entries if entry.original.endswith("b.txt"))
+    Path(entry_b.original).write_bytes(b"new")
+
+    dry = runner.invoke(app, ["restore", manifest.id])
+    assert dry.exit_code == 0, dry.stdout
+    assert "1 destination(s) existent" in dry.stdout
 
 
 def test_restore_unknown_session(tmp_path, monkeypatch):
