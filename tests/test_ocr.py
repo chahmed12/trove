@@ -103,6 +103,15 @@ def test_write_result_sidecar_and_overwrite(tmp_path):
     assert reason is None
 
 
+def test_write_result_preserves_arabic_utf8(tmp_path):
+    source = tmp_path / "a.png"
+    source.write_bytes(b"x")
+    result = ocr.OcrResult(path=str(source), ok=True, text="تقارير 2026", pages=1, langs=["ara"])
+    target, reason = ocr.write_result(result)
+    assert reason is None and target is not None
+    assert target.read_text(encoding="utf-8") == "تقارير 2026\n"
+
+
 def test_write_result_into_directory(tmp_path):
     source = tmp_path / "a.png"
     source.write_bytes(b"x")

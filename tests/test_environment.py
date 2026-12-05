@@ -17,6 +17,56 @@ def test_gpu_nvidia_parse(monkeypatch):
     assert gpus[1].vendor == "nvidia"
 
 
+def test_gpu_amd_parse(monkeypatch):
+    monkeypatch.setattr(
+        environment,
+        "_run",
+        lambda *a, **k: '{"card0": {"Card series": "Radeon RX 6800"}}',
+    )
+    gpus = environment._gpu_amd()
+    assert gpus[0].name == "Radeon RX 6800"
+    assert gpus[0].vendor == "amd"
+
+
+def test_gpu_amd_ignores_bad_json(monkeypatch):
+    monkeypatch.setattr(environment, "_run", lambda *a, **k: "not json")
+    assert environment._gpu_amd() == []
+
+
+def test_gpu_apple_parse(monkeypatch):
+    monkeypatch.setattr(environment.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(
+        environment,
+        "_run",
+        lambda *a, **k: '{"SPDisplaysDataType": [{"sppci_model": "Apple M2 Pro"}]}',
+    )
+    gpus = environment._gpu_apple()
+    assert gpus[0].name == "Apple M2 Pro"
+    assert gpus[0].vendor == "apple"
+
+
+def test_detect_disks_skips_unreadable(monkeypatch):
+    import types
+
+    partitions = [
+        types.SimpleNamespace(mountpoint="/ok"),
+        types.SimpleNamespace(mountpoint="/bad"),
+    ]
+
+    def fake_partitions(**kwargs):
+        return partitions
+
+    def fake_usage(mount):
+        if mount == "/bad":
+            raise OSError("drive gone")
+        return types.SimpleNamespace(total=10 * 1024**3, free=2.5 * 1024**3)
+
+    monkeypatch.setattr(environment.psutil, "disk_partitions", fake_partitions)
+    monkeypatch.setattr(environment.psutil, "disk_usage", fake_usage)
+    disks = environment.detect_disks()
+    assert [(disk.mount, disk.total_gb, disk.free_gb) for disk in disks] == [("/ok", 10.0, 2.5)]
+
+
 def test_detect_gpus_fallback_unknown(monkeypatch):
     monkeypatch.setattr(environment, "_gpu_nvidia", lambda: [])
     monkeypatch.setattr(environment, "_gpu_amd", lambda: [])

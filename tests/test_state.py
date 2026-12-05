@@ -18,3 +18,11 @@ def test_record_and_recent(tmp_path):
 def test_recent_empty(tmp_path):
     rows = state.recent(10, path_override=tmp_path / "empty.sqlite")
     assert rows == []
+
+
+def test_recent_orders_and_limits(tmp_path):
+    db = tmp_path / "audit.sqlite"
+    for index in range(3):
+        state.record("trash", f"/p/{index}", size=index, path_override=db)
+    rows = state.recent(2, path_override=db)
+    assert [row.path for row in rows] == ["/p/2", "/p/1"]

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 import zipfile
 from pathlib import Path
 
@@ -60,6 +62,33 @@ def test_read_snippet_extracts_docx(tmp_path):
     assert "Hello" in snippet and "world" in snippet
 
 
+def test_read_snippet_extracts_pdf(tmp_path, monkeypatch):
+    class _Page:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def get_text(self) -> str:
+            return self._text
+
+    class _Document:
+        def __init__(self, pages):
+            self._pages = pages
+
+        def __iter__(self):
+            return iter(self._pages)
+
+        def close(self) -> None:
+            return None
+
+    fake_fitz = types.SimpleNamespace(open=lambda path: _Document([_Page("Hello "), _Page("PDF")]))
+    monkeypatch.setitem(sys.modules, "fitz", fake_fitz)
+
+    path = tmp_path / "a.pdf"
+    path.write_bytes(b"%PDF-fake")
+    snippet = read_snippet(path)
+    assert "Hello" in snippet and "PDF" in snippet
+
+
 def test_collect_documents_filters_and_limits(tmp_path):
     (tmp_path / "a.txt").write_text("biologie")
     (tmp_path / "b.md").write_text("histoire")
@@ -94,6 +123,19 @@ def test_build_plan_makes_unique_names():
     names = [cluster.name for cluster in plan.clusters]
     assert len(set(names)) == 2
     assert any(name.endswith("-2") for name in names)
+
+
+def test_build_plan_respects_min_and_max_cluster():
+    docs = [_doc(f"d{index}", "") for index in range(5)]
+    vectors = [[1.0, 0.0]] * 3 + [[0.0, 1.0]] * 2
+
+    wide = build_plan(docs, vectors, threshold=0.9, min_cluster=3)
+    assert len(wide.clusters) == 1
+    assert set(wide.clusters[0].members) == {0, 1, 2}
+
+    narrow_docs = [_doc(f"n{index}", "") for index in range(4)]
+    narrow = build_plan(narrow_docs, [[1.0, 0.0]] * 4, threshold=0.9, max_cluster=2)
+    assert all(len(cluster.members) <= 2 for cluster in narrow.clusters)
 
 
 def test_name_cluster_uses_keywords():
@@ -131,6 +173,26 @@ def test_embed_documents_uses_cache(tmp_path):
     assert mode == "embeddings"
     assert len(calls) == 1
     assert again == vectors
+
+
+def test_embedding_cache_invalidated_when_file_changes(tmp_path):
+    path = tmp_path / "a.txt"
+    path.write_text("hello")
+    docs = [Document(path, "hello")]
+    calls: list[list[str]] = []
+
+    def fake_embed(texts, model, host, timeout):
+        calls.append(list(texts))
+        return [[1.0, 0.0] for _ in texts]
+
+    cache = tmp_path / "cache"
+    embed_documents(docs, model="m", cache_dir=cache, embedder=fake_embed)
+    embed_documents(docs, model="m", cache_dir=cache, embedder=fake_embed)
+    assert len(calls) == 1
+
+    path.write_text("hello world")
+    embed_documents(docs, model="m", cache_dir=cache, embedder=fake_embed)
+    assert len(calls) == 2
 
 
 def test_embed_documents_falls_back_to_lexical():
@@ -221,6 +283,44 @@ def test_apply_plan_moves_and_restores(tmp_path, monkeypatch):
     done, restore_failures = archive.restore(loaded)
     assert done == 2 and restore_failures == []
     assert (root / "a.txt").exists() and (root / "b.txt").exists()
+
+
+def test_apply_plan_collision_appends_suffix(tmp_path, monkeypatch):
+    monkeypatch.setattr(organize_module.archive, "data_dir", lambda: tmp_path / "data")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("biologie")
+    docs = [Document(root / "a.txt", "biologie")]
+    plan = build_plan(docs, [[1.0]], threshold=0.5)
+    plan.root = str(root)
+    plan.clusters = [organize_module.Cluster(name="Biologie", members=[0], cohesion=1.0)]
+
+    folder = root / "Biologie"
+    folder.mkdir()
+    (folder / "a.txt").write_text("existing")
+
+    manifest, failures = apply_plan(plan, {0: "Biologie"})
+    assert failures == []
+    assert (folder / "a.txt").read_text() == "existing"
+    assert (folder / "a (2).txt").exists()
+    assert manifest.entries[0].archived.endswith("a (2).txt")
+
+
+def test_apply_plan_preserves_arabic_folder_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(organize_module.archive, "data_dir", lambda: tmp_path / "data")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.txt").write_text("تقارير", encoding="utf-8")
+    (root / "b.txt").write_text("تقارير", encoding="utf-8")
+    docs = [Document(root / "a.txt", "تقارير"), Document(root / "b.txt", "تقارير")]
+    plan = build_plan(docs, [[1.0, 0.0], [0.99, 0.0]], threshold=0.9)
+    plan.root = str(root)
+
+    manifest, failures = apply_plan(plan, {0: "تقارير"})
+    assert failures == []
+    assert (root / "تقارير" / "a.txt").exists()
+    assert (root / "تقارير" / "b.txt").exists()
+    assert len(manifest.entries) == 2
 
 
 def test_apply_plan_skips_invalid_folder_name(tmp_path, monkeypatch):

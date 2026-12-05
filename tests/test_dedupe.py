@@ -86,6 +86,23 @@ def test_build_candidates_excludes_keeper(tmp_path):
     assert candidates[0].category == "duplicate:deadbeef"
 
 
+def test_missing_root_counts_error(tmp_path):
+    report = dedupe.find_duplicates([tmp_path / "missing"])
+    assert report.errors == 1
+    assert report.groups == []
+
+
+def test_symlinks_are_not_followed(tmp_path):
+    target = tmp_path / "a.txt"
+    target.write_bytes(b"same")
+    link = tmp_path / "link.txt"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unsupported on this filesystem")
+    assert dedupe.find_duplicates([tmp_path]).groups == []
+
+
 def test_report_to_dict(tmp_path):
     _write(tmp_path / "a.txt", b"same")
     _write(tmp_path / "b.txt", b"same")

@@ -111,6 +111,25 @@ def test_restore_overwrite_trashes_existing(tmp_path, manifest_store):
     assert original.read_bytes() == b"archived"
 
 
+def test_plan_sources_skips_trove_data(tmp_path, manifest_store):
+    blocked = _file(manifest_store / "nested" / "a.txt")
+    items, skipped = archive_module.plan_sources([blocked], tmp_path / "vault")
+    assert items == []
+    assert any(reason == "donnees trove" for _path, reason in skipped)
+
+
+def test_archive_roundtrip_preserves_arabic_name(tmp_path, manifest_store):
+    original = _file(tmp_path / "src" / "تقارير-2026.txt", b"data")
+    dest = tmp_path / "vault"
+    items, _ = archive_module.plan_sources([original], dest)
+    manifest, failures = archive_module.archive_items(items, dest)
+    assert not failures
+
+    done, restore_failures = archive_module.restore(manifest)
+    assert done == 1 and not restore_failures
+    assert original.read_bytes() == b"data"
+
+
 def test_archive_move_failure_leaves_no_manifest(tmp_path, manifest_store):
     original = _file(tmp_path / "src" / "a.txt")
     dest = tmp_path / "vault"

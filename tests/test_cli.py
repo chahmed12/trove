@@ -362,3 +362,197 @@ def test_organize_missing_path(tmp_path):
     result = runner.invoke(app, ["organize", str(tmp_path / "nope")])
     assert result.exit_code == 1
     assert "Introuvable" in result.stdout
+
+
+def test_audit_records_archive_and_undo(tmp_path, isolated_config, isolated_data, capture_audit):
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_bytes(b"x")
+    dest = tmp_path / "vault"
+
+    archived = runner.invoke(app, ["archive", str(source), "--dest", str(dest), "--apply", "--yes"])
+    assert archived.exit_code == 0, archived.stdout
+    assert capture_audit[-1]["action"] == "archive"
+    assert "id" in json.loads(capture_audit[-1]["detail"])
+
+    undone = runner.invoke(app, ["undo", "--apply", "--yes"])
+    assert undone.exit_code == 0, undone.stdout
+    assert capture_audit[-1]["action"] == "undo"
+    assert source.exists()
+
+
+def test_restore_by_explicit_id(tmp_path, isolated_config, isolated_data):
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_bytes(b"payload")
+    archived = runner.invoke(
+        app,
+        ["archive", str(source), "--dest", str(tmp_path / "vault"), "--apply", "--yes"],
+    )
+    assert archived.exit_code == 0, archived.stdout
+    manifest_id = cli_commands.archive_mod.latest_manifest().id
+
+    restored = runner.invoke(app, ["restore", manifest_id, "--apply", "--yes"])
+    assert restored.exit_code == 0, restored.stdout
+    assert source.read_bytes() == b"payload"
+
+
+def test_undo_without_sessions_warns(isolated_config, isolated_data):
+    result = runner.invoke(app, ["undo", "--apply", "--yes"])
+    assert result.exit_code == 0
+    assert "Rien a annuler" in result.stdout
+
+
+def test_archive_apply_without_yes_aborts(tmp_path, isolated_config, isolated_data):
+    source = tmp_path / "a.txt"
+    source.write_bytes(b"x")
+    result = runner.invoke(
+        app,
+        ["archive", str(source), "--dest", str(tmp_path / "vault"), "--apply"],
+        input="n\n",
+    )
+    assert result.exit_code == 1
+    assert "Annule." in result.stdout
+    assert source.exists()
+
+
+def test_restore_conflict_requires_overwrite(tmp_path, isolated_config, isolated_data):
+    source = tmp_path / "src" / "a.txt"
+    source.parent.mkdir()
+    source.write_bytes(b"archived")
+    archived = runner.invoke(
+        app,
+        ["archive", str(source), "--dest", str(tmp_path / "vault"), "--apply", "--yes"],
+    )
+    assert archived.exit_code == 0, archived.stdout
+    source.write_bytes(b"current")
+
+    result = runner.invoke(app, ["restore", "latest", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "Restauration refusee" in result.stdout
+    assert source.read_bytes() == b"current"
+
+
+def test_dedupe_invalid_keep_exits(tmp_path, isolated_config):
+    result = runner.invoke(app, ["dedupe", str(tmp_path), "--keep", "bogus"])
+    assert result.exit_code == 1
+    assert "Politique inconnue" in result.stdout
+
+
+def test_dedupe_json_plan(tmp_path, isolated_config):
+    _duplicates(tmp_path)
+    out = tmp_path / "dedupe.json"
+    result = runner.invoke(app, ["dedupe", str(tmp_path), "--json", str(out)])
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["duplicate_files"] == 1
+    assert len(payload["groups"]) == 1
+
+
+def test_dedupe_no_duplicates(tmp_path, isolated_config):
+    (tmp_path / "a.txt").write_bytes(b"one")
+    (tmp_path / "b.txt").write_bytes(b"two")
+    result = runner.invoke(app, ["dedupe", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Aucun doublon" in result.stdout
+
+
+def test_ocr_overwrite_sidecar(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    image = _image(tmp_path)
+    sidecar = image.with_name(image.name + ".txt")
+    sidecar.write_text("old", encoding="utf-8")
+
+    kept = runner.invoke(app, ["ocr", str(image), "--langs", "eng", "--write"])
+    assert kept.exit_code == 0, kept.stdout
+    assert sidecar.read_text(encoding="utf-8") == "old"
+
+    replaced = runner.invoke(app, ["ocr", str(image), "--langs", "eng", "--write", "--overwrite"])
+    assert replaced.exit_code == 0, replaced.stdout
+    assert sidecar.read_text(encoding="utf-8") == "bonjour le monde\n"
+
+
+def test_ocr_all_fail_exit_1(tmp_path, monkeypatch):
+    mod = cli_commands.ocr_mod
+    monkeypatch.setattr(mod, "available_languages", lambda: ["eng"])
+
+    def fake_file(path, langs, run=None):
+        return mod.OcrResult(path=str(path), ok=False, langs=list(langs), error="boom")
+
+    monkeypatch.setattr(mod, "ocr_file", fake_file)
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    result = runner.invoke(app, ["ocr", str(_image(tmp_path)), "--langs", "eng"])
+    assert result.exit_code == 1
+    assert "boom" in result.stdout
+
+
+def test_organize_interactive_skip(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch)
+    result = runner.invoke(app, ["organize", str(tmp_path), "--apply"], input="s\n")
+    assert result.exit_code == 0, result.stdout
+    assert "Aucun fichier deplace" in result.stdout
+    assert (tmp_path / "a.txt").exists()
+
+
+def test_organize_interactive_rename(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch)
+    result = runner.invoke(
+        app, ["organize", str(tmp_path), "--apply"], input="r\nNouveau-Dossier\n"
+    )
+    assert result.exit_code == 0, result.stdout
+    folder = tmp_path / "Nouveau-Dossier"
+    assert (folder / "a.txt").exists()
+    assert (folder / "b.txt").exists()
+    assert (tmp_path / "c.txt").exists()
+
+
+def test_organize_lexical_flag_skips_ollama(tmp_path, monkeypatch, isolated_config):
+    _text_docs(tmp_path)
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("ollama should not be called")
+
+    monkeypatch.setattr(cli_commands.organize_mod, "ollama_embed", boom)
+    out = tmp_path / "plan.json"
+    result = runner.invoke(app, ["organize", str(tmp_path), "--lexical", "--json", str(out)])
+    assert result.exit_code == 0, result.stdout
+    assert "Mode : lexical" in result.stdout
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["mode"] == "lexical"
+
+
+def test_archive_nothing_to_archive(tmp_path, isolated_config):
+    result = runner.invoke(
+        app, ["archive", str(tmp_path / "missing"), "--dest", str(tmp_path / "vault")]
+    )
+    assert result.exit_code == 1
+    assert "Rien a archiver." in result.stdout
+
+
+def test_setup_writes_and_refuses_overwrite(tmp_path, monkeypatch, isolated_config, make_report):
+    report = make_report(ram=16.0)
+    monkeypatch.setattr(cli_commands, "detect_environment", lambda: report)
+
+    first = runner.invoke(app, ["setup"])
+    assert first.exit_code == 0, first.stdout
+    assert "Config ecrite" in first.stdout
+    assert (tmp_path / "config.toml").exists()
+
+    second = runner.invoke(app, ["setup"])
+    assert second.exit_code == 0
+    assert "Config deja presente" in second.stdout
+
+    forced = runner.invoke(app, ["setup", "--force"])
+    assert forced.exit_code == 0
+    assert "Config ecrite" in forced.stdout
+
+
+def test_history_renders_recorded_action(isolated_config, isolated_data):
+    cli_commands.state.record("archive", "/x/a.txt", "archive", 12, "{}")
+    result = runner.invoke(app, ["history"])
+    assert result.exit_code == 0
+    assert "archive" in result.stdout
+    assert "/x/a.txt" in result.stdout

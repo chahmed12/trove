@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+
+import pytest
+
 from trove.core.config import (
     config_from_hardware,
     default_config,
@@ -24,8 +28,6 @@ def test_roundtrip(tmp_path):
 
 
 def test_dumps_is_valid_toml(tmp_path):
-    import sys
-
     if sys.version_info >= (3, 11):
         import tomllib
     else:  # pragma: no cover - Python 3.10 fallback
@@ -51,3 +53,24 @@ def test_missing_file_returns_defaults(tmp_path):
     missing = tmp_path / "nope.toml"
     cfg = load_config(missing)
     assert cfg["ai"]["enabled"] is True
+
+
+def test_invalid_toml_raises(tmp_path):
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # pragma: no cover - Python 3.10 fallback
+        import tomli as tomllib
+
+    path = tmp_path / "bad.toml"
+    path.write_text("[ai\nenabled = true", encoding="utf-8")
+    with pytest.raises(tomllib.TOMLDecodeError):
+        load_config(path)
+
+
+def test_partial_config_merges_defaults(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[ai]\nenabled = false\n", encoding="utf-8")
+    cfg = load_config(path)
+    assert cfg["ai"]["enabled"] is False
+    assert cfg["ocr"]["langs"] == ["ara", "fra", "eng"]
+    assert cfg["general"]["archive_dest"] == "D:/Archive"
