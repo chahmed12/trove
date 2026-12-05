@@ -36,4 +36,18 @@ jobs:
         run: uv run mypy src
 
       - name: Test
-        run: uv run pytest --cov=trove --cov-report=term-missing
+        run: >-
+          uv run pytest
+          --cov=trove
+          --cov-branch
+          --cov-report=term-missing
+          --cov-report=xml
+          --cov-fail-under=85
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}-py${{ matrix.python }}
+          path: coverage.xml
+          if-no-files-found: ignore
