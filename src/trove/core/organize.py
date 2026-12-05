@@ -246,7 +246,7 @@ def read_snippet(path: str | Path, limit: int = SNIPPET_LIMIT) -> str:
             return _pdf_text(target, limit)
         if suffix == ".docx":
             return _docx_text(target, limit)
-        return target.read_text(encoding="utf-8", errors="replace")[:limit]
+        return target.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")[:limit]
     except OSError:
         return ""
 

@@ -10,6 +10,7 @@ import pytest
 from trove.cli import commands as cli_commands
 from trove.core import archive as archive_module
 from trove.core import config as config_module
+from trove.core import index as index_module
 from trove.core import state as state_module
 from trove.core.environment import (
     CPUInfo,
@@ -76,7 +77,7 @@ def isolated_config(tmp_path, monkeypatch):
 @pytest.fixture
 def isolated_data(tmp_path, monkeypatch):
     data = tmp_path / "data"
-    for module in (cli_commands, archive_module, state_module):
+    for module in (cli_commands, archive_module, index_module, state_module):
         monkeypatch.setattr(module, "data_dir", lambda: data)
     return data
 

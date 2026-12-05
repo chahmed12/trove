@@ -82,6 +82,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - No cloud calls and no document data is sent anywhere except the configured local
   Ollama host.
 
+### Milestone M6 — index & ask (local RAG with citations)
+- `trove index <file|dir>` — reads txt/md/rst/csv, PDF and DOCX text, splits it
+  into overlapping blocks, embeds them with local Ollama embeddings and stores a
+  compact SQLite index in the trove data directory.
+- Incremental and safe: unchanged documents are skipped, changed documents are
+  re-embedded, a changed embedding model (or `--rebuild`) rebuilds the index, and
+  failed embeddings leave the previous index untouched.
+- `--model` (embedding model), `--recursive/--no-recursive`, `--max-files`,
+  `--rebuild` and `--json` statistics; each run is recorded in the audit log.
+- `trove ask "question"` — embeds the question locally, ranks indexed blocks by
+  cosine similarity, and asks a local chat model to answer **only from those
+  passages** with numbered `[1]` citations. Sources are printed with path, score
+  and a short excerpt; `--json` writes the full answer and retrieved passages.
+- `--top` (1–20 passages), `--model` (chat), `--embed-model` (must match the
+  index) and `--lang auto|fr|ar|en`. Missing/empty indexes and model mismatches
+  produce clear hints (`trove index ...`).
+- No cloud calls: indexing and answering only talk to the configured local
+  Ollama host.
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or

@@ -1,0 +1,334 @@
+"""Tests for the local RAG index and cited answers (no Ollama required)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from trove.core import index as index_module
+from trove.core.organize import Document
+
+
+def _vector(text: str) -> list[float]:
+    lowered = text.lower()
+    if "mitose" in lowered:
+        return [1.0, 0.0, 0.0]
+    if "photosynthese" in lowered:
+        return [0.0, 1.0, 0.0]
+    return [0.0, 0.0, 1.0]
+
+
+def _embed(texts, model, host, timeout):
+    return [_vector(text) for text in texts]
+
+
+def _documents() -> list[Document]:
+    return [
+        Document(
+            path=Path("bio.txt"),
+            text="La mitose est une division cellulaire qui produit deux cellules filles.",
+        ),
+        Document(
+            path=Path("plantes.txt"),
+            text="La photosynthese convertit la lumiere solaire en energie chimique.",
+        ),
+    ]
+
+
+def _build(tmp_path: Path, model: str = "test-embed", **kwargs):
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(
+        _documents(), model=model, db_path=db, embedder=_embed, **kwargs
+    )
+    return db, stats
+
+
+def test_chunk_text_short_and_overlapping():
+    assert index_module.chunk_text("  hello   world ") == ["hello world"]
+    assert index_module.chunk_text("   ") == []
+
+    words = " ".join(f"mot{position}" for position in range(400))
+    chunks = index_module.chunk_text(words, size=100, overlap=20)
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert chunks[0].startswith("mot0")
+    assert chunks[0].split()[-1] in chunks[1].split()
+
+
+def test_chunk_text_rejects_invalid_size():
+    with pytest.raises(index_module.RagError):
+        index_module.chunk_text("abc", size=0)
+
+
+def test_collect_files_dedup_cap_and_warnings(tmp_path):
+    (tmp_path / "a.txt").write_text("alpha", encoding="utf-8")
+    (tmp_path / "c.bin").write_bytes(b"\x00")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "b.md").write_text("beta", encoding="utf-8")
+
+    documents, warnings = index_module.collect_files(
+        [tmp_path, tmp_path / "a.txt", tmp_path / "missing", tmp_path / "c.bin"]
+    )
+    assert [document.path.name for document in documents] == ["a.txt", "b.md"]
+    assert any("Introuvable" in warning for warning in warnings)
+    assert any("Format non supporte" in warning for warning in warnings)
+
+    capped, capped_warnings = index_module.collect_files([tmp_path], max_files=1)
+    assert [document.path.name for document in capped] == ["a.txt"]
+    assert any("limite 1" in warning for warning in capped_warnings)
+
+    shallow, _ = index_module.collect_files([tmp_path], recursive=False)
+    assert [document.path.name for document in shallow] == ["a.txt"]
+
+    none, invalid = index_module.collect_files([tmp_path], max_files=0)
+    assert none == []
+    assert any("invalide" in warning for warning in invalid)
+
+
+def test_collect_files_strips_utf8_bom(tmp_path):
+    (tmp_path / "bom.txt").write_bytes(b"\xef\xbb\xbfLa mitose.")
+    documents, _ = index_module.collect_files([tmp_path])
+    assert documents[0].text == "La mitose."
+
+
+def test_build_and_search_round_trip(tmp_path):
+    db, stats = _build(tmp_path)
+    assert stats.added == 2
+    assert stats.updated == 0
+    assert stats.skipped == 0
+    assert stats.chunks_indexed == 2
+    assert stats.chunks_total == 2
+    assert Path(stats.path) == db
+
+    info = index_module.index_info(db)
+    assert info.exists
+    assert info.documents == 2
+    assert info.chunks == 2
+    assert info.model == "test-embed"
+
+    hits = index_module.search("Parle-moi de la mitose.", "test-embed", db_path=db, embedder=_embed)
+    assert len(hits) == 2
+    assert hits[0].path.endswith("bio.txt")
+    assert hits[0].score == pytest.approx(1.0)
+    assert hits[0].to_dict()["ordinal"] == 0
+    assert "mitose" in hits[0].snippet()
+
+
+def test_build_incremental_skip_and_update(tmp_path):
+    db, first = _build(tmp_path)
+    assert first.added == 2
+
+    second = index_module.build_index(_documents(), model="test-embed", db_path=db, embedder=_embed)
+    assert second.added == 0
+    assert second.updated == 0
+    assert second.skipped == 2
+    assert second.chunks_indexed == 0
+    assert second.chunks_total == 2
+
+    changed = _documents()
+    changed[0] = Document(
+        path=Path("bio.txt"),
+        text="La mitose a ete mise a jour dans ce document.",
+    )
+    third = index_module.build_index(changed, model="test-embed", db_path=db, embedder=_embed)
+    assert third.updated == 1
+    assert third.skipped == 1
+    assert third.chunks_indexed == 1
+    hits = index_module.search("mitose", "test-embed", db_path=db, embedder=_embed, top_k=1)
+    assert "mise a jour" in hits[0].text
+
+
+def test_build_model_change_rebuilds_and_batches(tmp_path):
+    db, _ = _build(tmp_path)
+    changed = index_module.build_index(
+        _documents(), model="other-embed", db_path=db, embedder=_embed
+    )
+    assert changed.added == 2
+    assert any("Modele d'embedding change" in warning for warning in changed.warnings)
+    assert index_module.index_info(db).model == "other-embed"
+
+    rebuilt = index_module.build_index(
+        _documents(), model="other-embed", db_path=db, embedder=_embed, rebuild=True
+    )
+    assert rebuilt.added == 2
+    assert rebuilt.chunks_indexed == 2
+
+    calls: list[int] = []
+
+    def batching(texts, model, host, timeout):
+        calls.append(len(texts))
+        return [_embed([text], model, host, timeout)[0] for text in texts]
+
+    extra = _documents() + [Document(path=Path("c.txt"), text="La mitose encore.")]
+    index_module.build_index(
+        extra, model="other-embed", db_path=db, embedder=batching, rebuild=True, batch_size=2
+    )
+    assert calls == [2, 1]
+
+
+def test_build_validates_embeddings_and_inputs(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    with pytest.raises(index_module.RagError, match="Aucun document"):
+        index_module.build_index([], model="m", db_path=db)
+    with pytest.raises(index_module.RagError, match="Modele"):
+        index_module.build_index(_documents(), model="", db_path=db)
+
+    def incomplete(texts, model, host, timeout):
+        return []
+
+    with pytest.raises(index_module.RagError, match="incomplete"):
+        index_module.build_index(_documents(), model="m", db_path=db, embedder=incomplete)
+
+    def mixed(texts, model, host, timeout):
+        return [[1.0, 0.0] if "mitose" in text else [1.0, 0.0, 0.0] for text in texts]
+
+    with pytest.raises(index_module.RagError, match="incoherentes"):
+        index_module.build_index(_documents(), model="m", db_path=db, embedder=mixed)
+    assert index_module.index_info(db).documents == 0
+
+
+def test_search_errors(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    with pytest.raises(index_module.RagError, match="introuvable"):
+        index_module.search("q", "m", db_path=db, embedder=_embed)
+
+    with pytest.raises(index_module.RagError, match="Question vide"):
+        index_module.search("  ", "m", db_path=db, embedder=_embed)
+
+    db, _ = _build(tmp_path)
+    with pytest.raises(index_module.RagError, match="construit"):
+        index_module.search("mitose", "other", db_path=db, embedder=_embed)
+
+
+def test_search_empty_and_dimension_mismatch(tmp_path):
+    db, _ = _build(tmp_path)
+    conn = index_module._connect(db)
+    try:
+        conn.execute("DELETE FROM chunks")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(index_module.RagError, match="vide"):
+        index_module.search("mitose", "test-embed", db_path=db, embedder=_embed)
+
+    db2, _ = _build(tmp_path / "second")
+    conn = index_module._connect(db2)
+    try:
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'dimensions'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(index_module.RagError, match="Dimension"):
+        index_module.search("mitose", "test-embed", db_path=db2, embedder=_embed)
+
+
+def test_search_skips_unreadable_vectors(tmp_path):
+    db, _ = _build(tmp_path)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE chunks SET embedding = 'not json'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(index_module.RagError, match="Aucun passage exploitable"):
+        index_module.search("mitose", "test-embed", db_path=db, embedder=_embed)
+
+
+def test_index_info_missing(tmp_path):
+    info = index_module.index_info(tmp_path / "absent.sqlite3")
+    assert not info.exists
+    assert info.documents == 0
+    assert info.to_dict()["exists"] is False
+
+
+def test_build_answer_messages_and_answer(tmp_path):
+    db, _ = _build(tmp_path)
+    hits = index_module.search("mitose", "test-embed", db_path=db, embedder=_embed)
+    messages = index_module.build_answer_messages("Pourquoi la mitose ?", hits, "ar")
+    assert messages[0]["role"] == "system"
+    assert "only the numbered sources" in messages[0]["content"]
+    assert "Arabic" in messages[0]["content"]
+    assert "[1]" in messages[1]["content"]
+    assert "Pourquoi la mitose ?" in messages[1]["content"]
+
+    seen: list[str] = []
+
+    def chat(messages, model, host, timeout):
+        seen.append(messages[1]["content"])
+        return "Une division cellulaire [1]."
+
+    answer = index_module.answer_question(
+        "Pourquoi la mitose ?", hits, model="test-chat", chat=chat
+    )
+    assert answer.answer == "Une division cellulaire [1]."
+    assert len(answer.sources) == len(hits)
+    payload = answer.to_dict()
+    assert payload["model"] == "test-chat"
+    assert payload["sources"][0]["path"].endswith("bio.txt")
+    assert seen and "Question:" in seen[0]
+
+
+def test_answer_question_errors_and_empty_response():
+    hit = index_module.SearchHit(path="a.txt", text="texte", score=1.0, ordinal=0)
+    with pytest.raises(index_module.RagError, match="Question vide"):
+        index_module.answer_question("", [hit], model="m", chat=lambda *a: "x")
+    with pytest.raises(index_module.RagError, match="Aucun passage"):
+        index_module.answer_question("q", [], model="m", chat=lambda *a: "x")
+
+    def empty(messages, model, host, timeout):
+        return "   "
+
+    with pytest.raises(index_module.RagError, match="vide"):
+        index_module.answer_question("q", [hit], model="m", chat=empty)
+
+
+def test_answer_language_defaults_to_question_language():
+    messages = index_module.build_answer_messages(
+        "q", [index_module.SearchHit("a.txt", "x", 1.0, 0)]
+    )
+    assert "same language as the question" in messages[0]["content"]
+    french = index_module.build_answer_messages(
+        "q", [index_module.SearchHit("a.txt", "x", 1.0, 0)], "fr"
+    )
+    assert "French" in french[0]["content"]
+
+
+def test_snippet_truncates():
+    hit = index_module.SearchHit(path="a.txt", text="mot " * 200, score=0.5, ordinal=2)
+    snippet = hit.snippet(limit=20)
+    assert len(snippet) <= 23
+    assert snippet.endswith("...")
+
+
+def test_revise_chat_supports_plain_mode(monkeypatch):
+    from trove.core import revise
+
+    seen: dict = {}
+
+    class Response:
+        def read(self):
+            return json.dumps({"message": {"content": "ok"}}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def opener(request, timeout=0):
+        seen.update(json.loads(request.data.decode()))
+        return Response()
+
+    content = revise.ollama_chat(
+        [{"role": "user", "content": "x"}],
+        "m",
+        "http://x",
+        opener=opener,
+        json_mode=False,
+    )
+    assert content == "ok"
+    assert "format" not in seen

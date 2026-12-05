@@ -679,3 +679,147 @@ def test_revise_garbage_json_fails(tmp_path, monkeypatch, isolated_config):
     result = runner.invoke(app, ["revise", str(tmp_path)])
     assert result.exit_code == 1
     assert "Aucun contenu exploitable" in result.stdout
+
+
+def _index_vector(text):
+    lowered = text.lower()
+    if "mitose" in lowered:
+        return [1.0, 0.0, 0.0]
+    if "photosynthese" in lowered:
+        return [0.0, 1.0, 0.0]
+    return [0.0, 0.0, 1.0]
+
+
+def _patch_index_embed(monkeypatch):
+    def fake_embed(texts, model, host, timeout):
+        return [_index_vector(text) for text in texts]
+
+    monkeypatch.setattr(cli_commands.index_mod.organize, "ollama_embed", fake_embed)
+
+
+def _patch_ask_chat(monkeypatch, answer="La mitose divise la cellule [1]."):
+    monkeypatch.setattr(
+        cli_commands.index_mod,
+        "_chat_text",
+        lambda messages, model, host, timeout: answer,
+    )
+
+
+def _write_index_docs(tmp_path):
+    (tmp_path / "bio.txt").write_text("La mitose est une division cellulaire.", encoding="utf-8")
+    (tmp_path / "plantes.txt").write_text(
+        "La photosynthese convertit la lumiere.", encoding="utf-8"
+    )
+
+
+def test_index_builds_and_jsons(
+    tmp_path, monkeypatch, isolated_config, isolated_data, capture_audit
+):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    stats = tmp_path / "stats.json"
+    result = runner.invoke(app, ["index", str(tmp_path), "--json", str(stats)])
+    assert result.exit_code == 0, result.stdout
+    assert "bloc(s) indexes" in result.stdout
+    payload = json.loads(stats.read_text(encoding="utf-8"))
+    assert payload["added"] == 2
+    assert payload["chunks_total"] == 2
+    assert capture_audit[-1]["action"] == "index"
+
+
+def test_index_uses_config_roots(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    isolated_config["general"]["roots"] = [str(tmp_path)]
+    _patch_index_embed(monkeypatch)
+    result = runner.invoke(app, ["index"])
+    assert result.exit_code == 0, result.stdout
+    assert "2 document(s)" in result.stdout
+
+
+def test_index_no_documents(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["index", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "Aucun document texte" in result.stdout
+
+
+def test_index_invalid_max_files(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["index", str(tmp_path), "--max-files", "0"])
+    assert result.exit_code == 1
+    assert "max-files" in result.stdout
+
+
+def test_index_embedding_unavailable(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+
+    def boom(texts, model, host, timeout):
+        raise cli_commands.organize_mod.EmbeddingError("down")
+
+    monkeypatch.setattr(cli_commands.index_mod.organize, "ollama_embed", boom)
+    result = runner.invoke(app, ["index", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "ollama serve" in result.stdout
+
+
+def test_ask_answers_with_sources(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    built = runner.invoke(app, ["index", str(tmp_path)])
+    assert built.exit_code == 0, built.stdout
+
+    _patch_ask_chat(monkeypatch)
+    result = runner.invoke(app, ["ask", "Parle-moi de la mitose."])
+    assert result.exit_code == 0, result.stdout
+    assert "Reponse" in result.stdout
+    assert "La mitose divise la cellule" in result.stdout
+    assert "Sources" in result.stdout
+    assert "bio.txt" in result.stdout
+
+
+def test_ask_writes_json(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+
+    _patch_ask_chat(monkeypatch)
+    out = tmp_path / "answer.json"
+    result = runner.invoke(
+        app,
+        ["ask", "mitose", "--top", "1", "--embed-model", "test-embed", "--json", str(out)],
+    )
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["answer"].startswith("La mitose")
+    assert payload["top"] == 1
+    assert payload["lang"] == "auto"
+    assert payload["sources"][0]["path"].endswith("bio.txt")
+
+
+def test_ask_without_index(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["ask", "mitose"])
+    assert result.exit_code == 1
+    assert "Index introuvable" in result.stdout
+    assert "trove index" in result.stdout
+
+
+def test_ask_chat_unavailable(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+
+    def boom(messages, model, host, timeout):
+        raise cli_commands.revise_mod.ChatUnavailable("down")
+
+    monkeypatch.setattr(cli_commands.index_mod, "_chat_text", boom)
+    result = runner.invoke(app, ["ask", "mitose"])
+    assert result.exit_code == 1
+    assert "ollama serve" in result.stdout
+
+
+def test_ask_invalid_options(tmp_path, isolated_config, isolated_data):
+    empty = runner.invoke(app, ["ask", "   "])
+    assert empty.exit_code == 1
+    assert "Question vide" in empty.stdout
+
+    for args in (["--top", "0"], ["--top", "99"], ["--lang", "xx"]):
+        result = runner.invoke(app, ["ask", "mitose", *args])
+        assert result.exit_code == 1, (args, result.stdout)

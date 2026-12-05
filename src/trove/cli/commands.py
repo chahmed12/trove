@@ -8,11 +8,13 @@ import subprocess
 from pathlib import Path
 
 import typer
+from rich.markup import escape
 from rich.table import Table
 
 from trove.core import archive as archive_mod
 from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
+from trove.core import index as index_mod
 from trove.core import ocr as ocr_mod
 from trove.core import organize as organize_mod
 from trove.core import revise as revise_mod
@@ -1092,3 +1094,184 @@ def register(app: typer.Typer) -> None:
             + (f" · [green]{len(deck.quiz)} question(s)[/green]" if deck.quiz else "")
             + f" · {source_count} source(s)"
         )
+
+    @app.command()
+    def index(
+        paths: list[str] | None = typer.Argument(None, help="Fichiers/dossiers a indexer."),
+        model: str = typer.Option("", "--model", help="Modele d'embedding (defaut: config)."),
+        recursive: bool = typer.Option(
+            True, "--recursive/--no-recursive", help="Parcourir les sous-dossiers."
+        ),
+        max_files: int = typer.Option(
+            index_mod.DEFAULT_MAX_FILES, "--max-files", help="Nombre max de documents."
+        ),
+        rebuild: bool = typer.Option(False, "--rebuild", help="Reconstruire tout l'index."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire les statistiques JSON."),
+    ) -> None:
+        """Index local text documents for retrieval with trove ask."""
+        if max_files < 1:
+            console.print("[red]--max-files doit etre >= 1.[/red]")
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        roots = _roots_or_default(paths, cfg)
+        if not roots:
+            roots = [Path.cwd()]
+        documents, warnings = index_mod.collect_files(
+            roots, recursive=recursive, max_files=max_files
+        )
+        for warning in warnings:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if not documents:
+            console.print("[red]Aucun document texte a indexer.[/red]")
+            raise typer.Exit(1)
+
+        embed_model = model or str(cfg["ai"]["embed_model"])
+        console.print(f"Indexation avec [cyan]{embed_model}[/cyan] · {len(documents)} document(s)")
+        try:
+            stats = index_mod.build_index(
+                documents,
+                model=embed_model,
+                host=str(cfg["ai"]["host"]),
+                rebuild=rebuild,
+            )
+        except organize_mod.EmbeddingError as exc:
+            console.print(f"[red]Indexation impossible[/red] : {exc}")
+            console.print(
+                "Verifie qu'Ollama tourne ([cyan]ollama serve[/cyan]) et que le modele "
+                "est present ([cyan]trove models[/cyan])."
+            )
+            raise typer.Exit(1) from None
+        except index_mod.RagError as exc:
+            console.print(f"[red]Indexation impossible[/red] : {exc}")
+            raise typer.Exit(1) from None
+
+        for warning in stats.warnings:
+            console.print(f"[yellow]{warning}[/yellow]")
+        console.print(
+            f"[green]{stats.chunks_indexed} bloc(s) indexes[/green] · "
+            f"{stats.added} ajoute(s) · {stats.updated} mis a jour · "
+            f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s)"
+        )
+        console.print(f"Index : {stats.path}")
+
+        if json_out is not None:
+            try:
+                json_out.parent.mkdir(parents=True, exist_ok=True)
+                json_out.write_text(
+                    json.dumps(stats.to_dict(), indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                console.print(f"[red]Ecriture impossible[/red] : {exc}")
+                raise typer.Exit(1) from None
+            console.print(f"[green]Statistiques JSON[/green] : {json_out}")
+
+        state.record(
+            "index",
+            stats.path,
+            "index",
+            stats.chunks_total,
+            json.dumps(
+                {
+                    "model": stats.model,
+                    "documents": stats.documents_scanned,
+                    "added": stats.added,
+                    "updated": stats.updated,
+                    "skipped": stats.skipped,
+                    "chunks": stats.chunks_total,
+                }
+            ),
+        )
+
+    @app.command()
+    def ask(
+        question: str = typer.Argument(..., help="Question en langage naturel."),
+        top: int = typer.Option(index_mod.DEFAULT_TOP, "--top", help="Passages recuperes."),
+        model: str = typer.Option("", "--model", help="Modele de chat (defaut: config)."),
+        embed_model: str = typer.Option(
+            "", "--embed-model", help="Modele d'embedding (doit correspondre a l'index)."
+        ),
+        lang: str = typer.Option("auto", "--lang", help="Langue: auto|fr|ar|en."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire la reponse JSON."),
+    ) -> None:
+        """Answer a question from the local index, with numbered sources."""
+        if not question.strip():
+            console.print("[red]Question vide.[/red]")
+            raise typer.Exit(1)
+        if top < 1 or top > index_mod.MAX_TOP:
+            console.print(f"[red]--top invalide[/red] : 1 a {index_mod.MAX_TOP} passages.")
+            raise typer.Exit(1)
+        lang = lang.lower()
+        if lang not in revise_mod.LANGUAGES:
+            console.print(f"[red]Langue inconnue[/red] : {lang} (choix: auto, fr, ar, en)")
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        info = index_mod.index_info()
+        if not info.exists:
+            console.print("[red]Index introuvable.[/red]")
+            console.print("Lance d'abord : [cyan]trove index <dossier>[/cyan]")
+            raise typer.Exit(1)
+
+        try:
+            hits = index_mod.search(
+                question,
+                model=embed_model or str(cfg["ai"]["embed_model"]),
+                host=str(cfg["ai"]["host"]),
+                top_k=top,
+            )
+        except organize_mod.EmbeddingError as exc:
+            console.print(f"[red]Recherche impossible[/red] : {exc}")
+            console.print(
+                "Verifie qu'Ollama tourne ([cyan]ollama serve[/cyan]) et que le modele "
+                "est present ([cyan]trove models[/cyan])."
+            )
+            raise typer.Exit(1) from None
+        except index_mod.RagError as exc:
+            console.print(f"[red]Recherche impossible[/red] : {exc}")
+            raise typer.Exit(1) from None
+
+        chat_model = model or str(cfg["ai"]["chat_model"])
+        try:
+            answer = index_mod.answer_question(
+                question,
+                hits,
+                model=chat_model,
+                host=str(cfg["ai"]["host"]),
+                lang=lang,
+            )
+        except revise_mod.ReviseError as exc:
+            console.print(f"[red]Reponse impossible[/red] : {exc}")
+            console.print(
+                "Verifie qu'Ollama tourne ([cyan]ollama serve[/cyan]) et que le modele "
+                "est present ([cyan]trove models[/cyan])."
+            )
+            raise typer.Exit(1) from None
+        except index_mod.RagError as exc:
+            console.print(f"[red]Reponse impossible[/red] : {exc}")
+            raise typer.Exit(1) from None
+
+        console.print("\n[bold]Reponse[/bold]\n")
+        console.print(answer.answer, markup=False)
+        console.print("\n[bold]Sources[/bold]")
+        for position, source in enumerate(answer.sources, start=1):
+            console.print(f"{position}. {escape(source.path)} · {source.score:.0%}")
+            if source.snippet():
+                console.print(f"   {escape(source.snippet())}", style="dim")
+
+        if json_out is not None:
+            payload = answer.to_dict()
+            payload["lang"] = lang
+            payload["top"] = top
+            payload["index"] = info.to_dict()
+            try:
+                json_out.parent.mkdir(parents=True, exist_ok=True)
+                json_out.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                console.print(f"[red]Ecriture impossible[/red] : {exc}")
+                raise typer.Exit(1) from None
+            console.print(f"\n[green]Reponse JSON[/green] : {json_out}")

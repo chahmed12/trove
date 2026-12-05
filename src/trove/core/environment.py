@@ -259,7 +259,7 @@ def _tool(
 
 def detect_tools() -> list[ToolStatus]:
     tools = [
-        _tool("ollama", note="IA locale (organize/revise/ask)"),
+        _tool("ollama", note="IA locale (organize/index/revise/ask)"),
         _tool("tesseract", ["tesseract", "--version"], note="OCR des PDF scannes"),
         _tool("git", note="optionnel"),
         _tool("ffmpeg", ["ffmpeg", "-version"], note="optionnel (media)"),

@@ -213,17 +213,18 @@ def ollama_chat(
     host: str,
     timeout: float = CHAT_TIMEOUT,
     opener: Opener | None = None,
+    json_mode: bool = True,
 ) -> str:
     url = host.rstrip("/") + "/api/chat"
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": list(messages),
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.2},
-        }
-    ).encode("utf-8")
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": list(messages),
+        "stream": False,
+        "options": {"temperature": 0.2},
+    }
+    if json_mode:
+        payload["format"] = "json"
+    body = json.dumps(payload).encode("utf-8")
     request = Request(url, data=body, headers={"Content-Type": "application/json"})
     open_fn = opener or urlopen
     try:
