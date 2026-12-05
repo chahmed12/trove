@@ -257,3 +257,81 @@ def test_ocr_no_targets(tmp_path, monkeypatch):
     result = runner.invoke(app, ["ocr", str(tmp_path), "--langs", "eng"])
     assert result.exit_code == 1
     assert "Aucune image" in result.stdout
+
+
+def _text_docs(tmp_path):
+    (tmp_path / "a.txt").write_text("biologie cellule")
+    (tmp_path / "b.txt").write_text("biologie cellule")
+    (tmp_path / "c.txt").write_text("histoire geographie")
+
+
+def _patch_embed(monkeypatch, vectors=None):
+    payload = vectors or [[1.0, 0.0], [0.99, 0.05], [0.0, 1.0]]
+
+    def fake_embed(docs, **kwargs):
+        return list(payload), "lexical", None
+
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+    monkeypatch.setattr(cli_commands.organize_mod, "embed_documents", fake_embed)
+
+
+def test_organize_dry_run(tmp_path, monkeypatch):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch)
+    result = runner.invoke(app, ["organize", str(tmp_path)])
+    assert result.exit_code == 0, result.stdout
+    assert "Groupes proposes" in result.stdout
+    assert "Dry-run" in result.stdout
+    assert (tmp_path / "a.txt").exists()
+
+
+def test_organize_json(tmp_path, monkeypatch):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch)
+    out = tmp_path / "plan.json"
+    result = runner.invoke(app, ["organize", str(tmp_path), "--json", str(out)])
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["mode"] == "lexical"
+    assert len(payload["clusters"]) == 1
+    assert any(path.endswith("a.txt") for path in payload["clusters"][0]["files"])
+
+
+def test_organize_apply_then_restore(tmp_path, monkeypatch):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch)
+    monkeypatch.setattr(cli_commands.archive_mod, "data_dir", lambda: tmp_path / "data")
+
+    result = runner.invoke(app, ["organize", str(tmp_path), "--apply", "--yes"])
+    assert result.exit_code == 0, result.stdout
+    folders = [path for path in tmp_path.iterdir() if path.is_dir() and path.name != "data"]
+    assert len(folders) == 1
+    assert (folders[0] / "a.txt").exists()
+    assert (tmp_path / "c.txt").exists()
+
+    restore = runner.invoke(app, ["restore", "latest", "--apply", "--yes"])
+    assert restore.exit_code == 0, restore.stdout
+    assert (tmp_path / "a.txt").exists()
+    assert (tmp_path / "b.txt").exists()
+
+
+def test_organize_no_clusters(tmp_path, monkeypatch):
+    _text_docs(tmp_path)
+    _patch_embed(monkeypatch, vectors=[[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+    result = runner.invoke(app, ["organize", str(tmp_path)])
+    assert result.exit_code == 0, result.stdout
+    assert "Aucun groupe pertinent" in result.stdout
+
+
+def test_organize_too_few_documents(tmp_path, monkeypatch):
+    (tmp_path / "only.txt").write_text("seul")
+    _patch_embed(monkeypatch)
+    result = runner.invoke(app, ["organize", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Pas assez" in result.stdout
+
+
+def test_organize_missing_path(tmp_path):
+    result = runner.invoke(app, ["organize", str(tmp_path / "nope")])
+    assert result.exit_code == 1
+    assert "Introuvable" in result.stdout

@@ -14,10 +14,12 @@ from trove.core import archive as archive_mod
 from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
 from trove.core import ocr as ocr_mod
+from trove.core import organize as organize_mod
 from trove.core.classify import classify_directory
 from trove.core.config import (
     config_from_hardware,
     config_path,
+    data_dir,
     load_config,
     save_config,
 )
@@ -827,3 +829,136 @@ def register(app: typer.Typer) -> None:
 
         if not ok_results:
             raise typer.Exit(1)
+
+    @app.command()
+    def organize(
+        path: str = typer.Argument(..., help="Dossier a organiser."),
+        recursive: bool = typer.Option(
+            True, "--recursive/--no-recursive", help="Parcourir les sous-dossiers."
+        ),
+        threshold: float = typer.Option(
+            organize_mod.DEFAULT_THRESHOLD, "--threshold", help="Similarite minimale (0-1)."
+        ),
+        model: str = typer.Option("", "--model", help="Modele d'embedding (defaut: config)."),
+        lexical: bool = typer.Option(False, "--lexical", help="Forcer la similarite lexicale."),
+        max_files: int = typer.Option(
+            organize_mod.DEFAULT_MAX_FILES, "--max-files", help="Nombre max de documents."
+        ),
+        min_cluster: int = typer.Option(2, "--min-cluster", help="Taille minimale d'un groupe."),
+        apply: bool = typer.Option(False, "--apply", help="Executer (sinon dry-run)."),
+        yes: bool = typer.Option(False, "--yes", help="Accepter tous les groupes proposes."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire le plan en JSON."),
+    ) -> None:
+        """Propose topic folders from local embeddings, with a review screen."""
+        root = Path(path).expanduser()
+        if not root.exists():
+            console.print(f"[red]Introuvable[/red] : {root}")
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        documents = organize_mod.collect_documents(root, recursive=recursive, max_files=max_files)
+        if len(documents) < 2:
+            console.print("[yellow]Pas assez de documents texte (2 minimum).[/yellow]")
+            return
+
+        embed_model = model or str(cfg["ai"]["embed_model"])
+        prefer = (not lexical) and bool(cfg["ai"].get("enabled", True))
+        vectors, mode, warning = organize_mod.embed_documents(
+            documents,
+            model=embed_model,
+            host=str(cfg["ai"]["host"]),
+            cache_dir=Path(data_dir()) / "embeddings",
+            prefer_embeddings=prefer,
+        )
+        if warning:
+            console.print(f"[yellow]{warning}[/yellow]")
+        console.print(f"Mode : [cyan]{mode}[/cyan] · {len(documents)} document(s)")
+
+        plan = organize_mod.build_plan(
+            documents, vectors, threshold=threshold, min_cluster=min_cluster
+        )
+        plan.root = str(root)
+        plan.mode = mode
+
+        if not plan.clusters:
+            console.print("[green]Aucun groupe pertinent[/green] (essaie un --threshold plus bas).")
+            if json_out:
+                json_out.write_text(
+                    json.dumps(plan.to_dict(), indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                console.print(f"[green]Plan JSON[/green] : {json_out}")
+            return
+
+        table = Table(title=f"Groupes proposes ({mode})")
+        table.add_column("Dossier")
+        table.add_column("Fichiers", justify="right")
+        table.add_column("Cohesion", justify="right")
+        table.add_column("Exemples")
+        for cluster in plan.clusters:
+            samples = [documents[member].path.name for member in cluster.members[:3]]
+            table.add_row(
+                cluster.name,
+                str(len(cluster.members)),
+                f"{cluster.cohesion:.0%}",
+                ", ".join(samples),
+            )
+        console.print(table)
+        console.print(f"{len(plan.edges)} relation(s) >= {threshold:.0%}")
+
+        if json_out:
+            json_out.write_text(
+                json.dumps(plan.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            console.print(f"[green]Plan JSON[/green] : {json_out}")
+
+        if not apply:
+            console.print(
+                "\n[yellow]Dry-run[/yellow] : rien n'a ete deplace. "
+                "Relance avec [cyan]--apply[/cyan] pour revoir et ranger."
+            )
+            return
+
+        decisions: dict[int, str | None] = {}
+        if yes:
+            for index, cluster in enumerate(plan.clusters):
+                decisions[index] = cluster.name
+        else:
+            for index, cluster in enumerate(plan.clusters):
+                console.rule(
+                    f"{cluster.name} · {len(cluster.members)} fichier(s) · {cluster.cohesion:.0%}"
+                )
+                for member in cluster.members:
+                    console.print(f"  {documents[member].path}", style="dim")
+                choice = (
+                    typer.prompt("a=accepter, r=renommer, s=ignorer", default="a").strip().lower()
+                )
+                if choice.startswith("s"):
+                    decisions[index] = None
+                elif choice.startswith("r"):
+                    new_name = typer.prompt("Nom du dossier", default=cluster.name)
+                    decisions[index] = organize_mod.sanitize_name(new_name) or cluster.name
+                else:
+                    decisions[index] = cluster.name
+
+        manifest, failures = organize_mod.apply_plan(plan, decisions)
+        for source_path, reason in failures:
+            console.print(f"[red]Echec[/red] {source_path} : {reason}")
+        if not manifest.entries:
+            console.print("[yellow]Aucun fichier deplace.[/yellow]")
+            return
+
+        moved = len(manifest.entries)
+        folders = len([name for name in decisions.values() if name])
+        state.record(
+            "organize",
+            str(root),
+            "organize",
+            manifest.total_size(),
+            json.dumps({"id": manifest.id, "mode": mode, "folders": folders}),
+        )
+        console.print(f"[green]{moved} fichier(s) ranges[/green] dans {folders} dossier(s).")
+        console.print(
+            f"Session : [bold]{manifest.id}[/bold] · annuler : "
+            f"[cyan]trove restore {manifest.id} --apply[/cyan]"
+        )

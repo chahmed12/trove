@@ -53,6 +53,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `trove models` now reports missing recommended OCR languages with that hint.
 - Every written sidecar is recorded in the audit log (`ocr` action).
 
+### Milestone M4 — organize (relationship graph + review screen)
+- `trove organize <dir>` — reads text-like files (txt/md/rst/csv, PDF text via
+  PyMuPDF, DOCX via the standard library), embeds them locally with Ollama
+  (`ai.embed_model`), builds a similarity graph and proposes topic folders.
+- Graceful offline fallback to TF lexical vectors when Ollama is unavailable, so
+  the command still works with no network and no model installed.
+- Human-in-the-loop review: dry-run first; `--apply` shows each group with its
+  files, cohesion and a suggested keyword name, then asks accept / rename / skip;
+  `--yes` accepts all. Nothing moves without that step.
+- Reversible: applied moves are recorded in a manifest and can be undone with
+  `trove restore <session-id> --apply` (or `trove restore latest`).
+- Embedding cache keyed by model + path + size + mtime; options `--threshold`,
+  `--max-files`, `--min-cluster`, `--model`, `--lexical` and `--json`.
+- The audit log records each organize session.
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or

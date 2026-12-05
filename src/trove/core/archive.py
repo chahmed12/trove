@@ -87,6 +87,11 @@ def _new_id() -> str:
     return f"{stamp}-{secrets.token_hex(3)}"
 
 
+def new_session_id() -> str:
+    """Return a fresh, sortable session identifier (archive or organize)."""
+    return _new_id()
+
+
 def _dump(manifest: ArchiveManifest) -> str:
     return json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False)
 

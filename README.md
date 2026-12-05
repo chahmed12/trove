@@ -68,6 +68,8 @@ trove undo                           # reverse the last archive session
 
 trove ocr ~/Scans --langs ara+fra    # extract text locally (Tesseract)
 trove ocr ~/Scans/course.pdf --write # drop a course.pdf.txt sidecar
+
+trove organize ~/Documents           # propose topic folders (dry-run, review)
 ```
 
 ## Hardware-aware, not machine-specific
@@ -96,7 +98,7 @@ tested with mocked probes across Windows, macOS and Linux.
 | **M1** | `scan` · `classify` · `clean` |
 | **M2** | `dedupe` (byte-verified) · `archive` / `restore` / `undo` |
 | **M3** | `ocr` Arabic/French/English + `models` |
-| M4 | `organize` — relationship graph + embeddings, with a review screen |
+| **M4** | `organize` — relationship graph + embeddings, with a review screen |
 | M5 | `revise` — flashcards & quizzes via local LLM |
 | M6 | `index` · `ask` — local RAG with citations |
 | M7 | TUI polish · HTML report · docs · v1.0 |
