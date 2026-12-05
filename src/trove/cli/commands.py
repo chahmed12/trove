@@ -13,6 +13,7 @@ from rich.table import Table
 from trove.core import archive as archive_mod
 from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
+from trove.core import ocr as ocr_mod
 from trove.core.classify import classify_directory
 from trove.core.config import (
     config_from_hardware,
@@ -297,9 +298,15 @@ def register(app: typer.Typer) -> None:
         console.print(
             "\nOCR Tesseract : " + (", ".join(langs) if langs else "[yellow]non installe[/yellow]")
         )
-        missing = [lang for lang in ("ara", "fra") if langs and lang not in langs]
-        if missing:
-            console.print("  [yellow]Langues manquantes[/yellow] : " + ", ".join(missing))
+        if langs:
+            missing = [lang for lang in ocr_mod.RECOMMENDED_LANGS if lang not in langs]
+            if missing:
+                console.print(
+                    "  [yellow]Langues recommandees manquantes[/yellow] : " + ", ".join(missing)
+                )
+                console.print(f"  {ocr_mod.MISSING_HINT}")
+        else:
+            console.print(f"  {ocr_mod.MISSING_HINT}")
 
         cfg = load_config()
         console.print(f"\nConfig : {config_path()} (profil actuel : {cfg['hardware']['profile']})")
@@ -717,3 +724,106 @@ def register(app: typer.Typer) -> None:
                 manifest.dest,
             )
         console.print(table)
+
+    @app.command()
+    def ocr(
+        paths: list[str] = typer.Argument(..., help="Fichiers/dossiers (images ou PDF)."),
+        langs: str = typer.Option(
+            "", "--langs", help="Langues Tesseract, ex: ara+fra+eng (defaut: config)."
+        ),
+        recursive: bool = typer.Option(
+            True, "--recursive/--no-recursive", help="Parcourir les sous-dossiers."
+        ),
+        write: bool = typer.Option(
+            False, "--write", help="Ecrire un .txt a cote de chaque source."
+        ),
+        out_dir: Path | None = typer.Option(None, "--out", help="Dossier des .txt."),
+        overwrite: bool = typer.Option(False, "--overwrite", help="Remplacer un .txt existant."),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire les resultats en JSON."),
+    ) -> None:
+        """Extract text locally from images and PDFs with Tesseract."""
+        cfg = load_config()
+        requested = (
+            ocr_mod.parse_languages(langs) if langs else [str(lang) for lang in cfg["ocr"]["langs"]]
+        )
+        targets = ocr_mod.collect_targets(paths, recursive=recursive)
+        if not targets:
+            console.print("[red]Aucune image ou PDF trouve.[/red]")
+            raise typer.Exit(1)
+
+        available = ocr_mod.available_languages()
+        if not available:
+            console.print("[red]Tesseract introuvable ou sans langue.[/red]")
+            console.print(ocr_mod.MISSING_HINT)
+            raise typer.Exit(1)
+
+        chosen, missing = ocr_mod.resolve_languages(requested, available)
+        if missing:
+            console.print(
+                f"[yellow]Langues non installees ignorees[/yellow] : {', '.join(missing)}"
+            )
+            console.print(f"  {ocr_mod.MISSING_HINT}")
+        if not chosen:
+            console.print(
+                "[red]Aucune langue demandee n'est installee.[/red] "
+                f"Disponibles : {', '.join(available)}"
+            )
+            raise typer.Exit(1)
+
+        console.print(
+            f"OCR de [bold]{len(targets)}[/bold] fichier(s) · langues : "
+            f"[cyan]{'+'.join(chosen)}[/cyan]"
+        )
+        results = ocr_mod.ocr_paths(targets, chosen)
+
+        table = Table(title="Extraction OCR")
+        table.add_column("Fichier")
+        table.add_column("Pages", justify="right")
+        table.add_column("Caracteres", justify="right")
+        table.add_column("Statut")
+        for result in results:
+            status = "[green]ok[/green]" if result.ok else f"[red]{result.error}[/red]"
+            table.add_row(
+                result.path,
+                str(result.pages) if result.ok else "-",
+                str(result.chars) if result.ok else "-",
+                status,
+            )
+        console.print(table)
+
+        ok_results = [result for result in results if result.ok]
+        if write or out_dir is not None:
+            written = 0
+            for result in ok_results:
+                target, reason = ocr_mod.write_result(result, out_dir, overwrite)
+                if target is not None:
+                    written += 1
+                    state.record(
+                        "ocr",
+                        result.path,
+                        "ocr",
+                        result.chars,
+                        json.dumps({"langs": chosen, "out": str(target)}),
+                    )
+                elif reason and reason != "existe deja":
+                    console.print(f"[red]Echec[/red] {result.path} : {reason}")
+            console.print(f"[green]{written} fichier(s) texte ecrit(s)[/green].")
+        else:
+            for result in ok_results:
+                console.rule(result.path)
+                if result.text:
+                    console.print(result.text, markup=False)
+                else:
+                    console.print("[dim](texte vide)[/dim]")
+
+        if json_out:
+            payload = {
+                "langs": chosen,
+                "missing": missing,
+                "results": [result.to_dict() for result in results],
+            }
+            json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            console.print(f"[green]Resultats JSON[/green] : {json_out}")
+
+        if not ok_results:
+            raise typer.Exit(1)

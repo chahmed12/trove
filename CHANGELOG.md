@@ -38,6 +38,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Safety: destination/source/data-dir conflicts and dangerous paths are skipped;
   every session is audited (`archive` / `restore` / `undo`).
 
+### Milestone M3 — local OCR (Arabic / French / English)
+- `trove ocr <image|pdf|dir>` — extract text locally with Tesseract; images go
+  through the Tesseract CLI (no Pillow required), PDFs are rendered page by page
+  via the optional PyMuPDF extra (`uv sync --extra ocr`).
+- Prints text by default; `--write` drops a `name.ext.txt` sidecar, `--out DIR`
+  writes elsewhere, `--overwrite` replaces an existing sidecar; sources are
+  never modified.
+- `--json` output includes chosen/missing languages, page counts, character
+  counts and per-file errors.
+- Language resolution uses `ocr.langs` from the config, warns about requested
+  languages that are not installed and refuses when none is available, linking
+  to the tessdata files.
+- `trove models` now reports missing recommended OCR languages with that hint.
+- Every written sidecar is recorded in the audit log (`ocr` action).
+
 ### Added — terminal experience
 - Gradient "TROVE" startup banner on a bare `trove`, shown only on a real
   terminal (never when output is redirected/CI); disable with `--quiet`/`-q` or

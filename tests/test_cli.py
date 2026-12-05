@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from typer.testing import CliRunner
 
 from trove.cli import app
@@ -180,3 +182,78 @@ def test_restore_unknown_session(tmp_path, monkeypatch):
     result = runner.invoke(app, ["restore", "nope"])
     assert result.exit_code == 1
     assert "introuvable" in result.stdout
+
+
+def _image(tmp_path):
+    path = tmp_path / "page.png"
+    path.write_bytes(b"fakepng")
+    return path
+
+
+def _patch_ocr(monkeypatch, text="bonjour le monde"):
+    mod = cli_commands.ocr_mod
+    monkeypatch.setattr(mod, "available_languages", lambda: ["eng"])
+
+    def fake_file(path, langs, run=None):
+        return mod.OcrResult(path=str(path), ok=True, text=text, pages=1, langs=list(langs))
+
+    monkeypatch.setattr(mod, "ocr_file", fake_file)
+    monkeypatch.setattr(cli_commands.state, "record", lambda *a, **k: None)
+
+
+def test_ocr_prints_text(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    image = _image(tmp_path)
+    result = runner.invoke(app, ["ocr", str(image), "--langs", "eng"])
+    assert result.exit_code == 0, result.stdout
+    assert "bonjour le monde" in result.stdout
+
+
+def test_ocr_json(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    image = _image(tmp_path)
+    out = tmp_path / "ocr.json"
+    result = runner.invoke(app, ["ocr", str(image), "--langs", "eng", "--json", str(out)])
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["langs"] == ["eng"]
+    assert payload["results"][0]["text"] == "bonjour le monde"
+
+
+def test_ocr_write_sidecar(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    image = _image(tmp_path)
+    result = runner.invoke(app, ["ocr", str(image), "--langs", "eng", "--write"])
+    assert result.exit_code == 0, result.stdout
+    sidecar = image.with_name(image.name + ".txt")
+    assert sidecar.read_text(encoding="utf-8") == "bonjour le monde\n"
+
+
+def test_ocr_out_dir(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    image = _image(tmp_path)
+    out = tmp_path / "out"
+    result = runner.invoke(app, ["ocr", str(image), "--langs", "eng", "--out", str(out)])
+    assert result.exit_code == 0, result.stdout
+    assert (out / "page.png.txt").exists()
+
+
+def test_ocr_without_tesseract(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_commands.ocr_mod, "available_languages", lambda: [])
+    result = runner.invoke(app, ["ocr", str(_image(tmp_path)), "--langs", "eng"])
+    assert result.exit_code == 1
+    assert "Tesseract introuvable" in result.stdout
+
+
+def test_ocr_missing_language(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    result = runner.invoke(app, ["ocr", str(_image(tmp_path)), "--langs", "fra"])
+    assert result.exit_code == 1
+    assert "Aucune langue demandee" in result.stdout
+
+
+def test_ocr_no_targets(tmp_path, monkeypatch):
+    _patch_ocr(monkeypatch)
+    result = runner.invoke(app, ["ocr", str(tmp_path), "--langs", "eng"])
+    assert result.exit_code == 1
+    assert "Aucune image" in result.stdout

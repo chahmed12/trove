@@ -65,6 +65,9 @@ trove clean ~/Downloads              # propose regenerable caches (dry-run)
 trove dedupe ~/Downloads             # byte-verified duplicates (dry-run)
 trove archive ~/Downloads/old.zip --dest D:/Archive --apply
 trove undo                           # reverse the last archive session
+
+trove ocr ~/Scans --langs ara+fra    # extract text locally (Tesseract)
+trove ocr ~/Scans/course.pdf --write # drop a course.pdf.txt sidecar
 ```
 
 ## Hardware-aware, not machine-specific
@@ -92,7 +95,7 @@ tested with mocked probes across Windows, macOS and Linux.
 | **M0** | packaging + hardware detection + `doctor` / `setup` / `models` + CI |
 | **M1** | `scan` · `classify` · `clean` |
 | **M2** | `dedupe` (byte-verified) · `archive` / `restore` / `undo` |
-| M3 | `ocr` Arabic/French/English + `models` |
+| **M3** | `ocr` Arabic/French/English + `models` |
 | M4 | `organize` — relationship graph + embeddings, with a review screen |
 | M5 | `revise` — flashcards & quizzes via local LLM |
 | M6 | `index` · `ask` — local RAG with citations |
