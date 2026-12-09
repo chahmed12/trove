@@ -209,6 +209,53 @@ def test_hash_gives_identical_files_same_content_id(tmp_path):
         assert digest is not None
 
 
+def test_current_content_refs_include_verified_hashes(tmp_path):
+    root = _make_root(tmp_path)
+    (root / "a.txt").write_bytes(b"same")
+    (root / "b.txt").write_bytes(b"same")
+    with _catalog(tmp_path) as catalog:
+        catalog.build_snapshot([root])
+        catalog.hash_entries([root])
+        refs = catalog.current_content_refs([root])
+        assert set(refs) == {
+            str((root / "a.txt").resolve()),
+            str((root / "b.txt").resolve()),
+        }
+        content_ids = {content_id for content_id, _digest in refs.values()}
+        digests = {digest for _content_id, digest in refs.values()}
+        assert len(content_ids) == 1
+        assert len(digests) == 1
+        assert None not in digests
+
+
+def test_gc_removes_aborted_snapshots_and_unreferenced_contents(tmp_path):
+    root = _make_root(tmp_path)
+    (root / "a.txt").write_text("alpha", encoding="utf-8")
+    with _catalog(tmp_path) as catalog:
+        catalog.build_snapshot([root])
+        with catalog.conn:
+            catalog.conn.execute(
+                "INSERT INTO snapshots "
+                "(parent_id, status, created_at, scope_roots, stats_json) "
+                "VALUES (NULL, 'aborted', '2026-01-01T00:00:00+00:00', '[]', '{}')"
+            )
+            catalog.conn.execute(
+                "INSERT INTO contents "
+                "(content_hash, algorithm, size, first_seen, last_seen) "
+                "VALUES ('unused', 'sha256', 1, '2026-01-01T00:00:00+00:00', "
+                "'2026-01-01T00:00:00+00:00')"
+            )
+        stats = catalog.gc()
+        assert stats.aborted_snapshots == 1
+        assert stats.unreferenced_contents == 1
+        assert catalog.gc().to_dict() == {
+            "aborted_snapshots": 0,
+            "unreferenced_contents": 0,
+        }
+        assert catalog.current_snapshot() is not None
+        assert catalog.current_entries()
+
+
 def test_recent_entries_are_racily_clean(tmp_path):
     root = _make_root(tmp_path)
     source = root / "a.txt"
@@ -281,6 +328,10 @@ def test_cli_catalog_build_list_show_current_diff_hash_revert(tmp_path, isolated
     hashed = runner.invoke(app, ["catalog", "hash", str(root)])
     assert hashed.exit_code == 0, hashed.stdout
     assert "verifies" in hashed.stdout
+
+    garbage = runner.invoke(app, ["catalog", "gc"])
+    assert garbage.exit_code == 0, garbage.stdout
+    assert "GC catalogue" in garbage.stdout
 
     reverted = runner.invoke(app, ["catalog", "revert", "1"])
     assert reverted.exit_code == 0, reverted.stdout

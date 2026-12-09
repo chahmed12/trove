@@ -729,6 +729,22 @@ def test_index_builds_and_jsons(
     assert capture_audit[-1]["action"] == "index"
 
 
+def test_index_reuses_embeddings_after_rename(
+    tmp_path, monkeypatch, isolated_config, isolated_data
+):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+
+    (tmp_path / "bio.txt").rename(tmp_path / "biologie.txt")
+    result = runner.invoke(app, ["index", str(tmp_path)])
+    assert result.exit_code == 0, result.stdout
+    assert "1 reutilise(s)" in result.stdout
+    assert "1 retire(s)" in result.stdout
+    hits = cli_commands.index_mod.lexical_search("mitose")
+    assert hits[0].path.endswith("biologie.txt")
+
+
 def test_index_uses_config_roots(tmp_path, monkeypatch, isolated_config, isolated_data):
     _write_index_docs(tmp_path)
     isolated_config["general"]["roots"] = [str(tmp_path)]

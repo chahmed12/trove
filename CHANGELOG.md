@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Versioned file catalog with linear snapshots, dry-run-safe revert, scoped diffs,
+  quick signatures, on-demand full content hashes and `catalog gc` cleanup.
+- `trove index` pipeline stages for catalog, lexical FTS5 and semantic embeddings,
+  including `--budget`, partial coverage and lexical fallback for `trove ask`.
+- Content-addressed embedding cache keyed by model and chunk text; renames, moves
+  and rebuilds reuse vectors instead of recomputing them.
+- Index rows now retain catalog `content_id`/`content_hash` links, and v2 indexes
+  migrate in place while preserving existing embeddings.
+
+### Changed
+- `trove index` removes documents that disappeared from fully scanned roots, while
+  preserving entries outside the scanned roots or when the scan is truncated.
+- `trove index` reports reused/computed chunks and removed documents in text and
+  JSON output.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added

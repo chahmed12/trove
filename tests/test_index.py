@@ -142,6 +142,203 @@ def test_build_incremental_skip_and_update(tmp_path):
     assert "mise a jour" in hits[0].text
 
 
+def test_rename_reuses_cached_embeddings(tmp_path):
+    first = tmp_path / "bio.txt"
+    first.write_text("La mitose est une division cellulaire.", encoding="utf-8")
+    db = tmp_path / "index.sqlite3"
+    text = "La mitose est une division cellulaire."
+    index_module.build_index(
+        [Document(path=first, text=text)],
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        roots=[tmp_path],
+        content_ids={str(first): 42},
+        content_hashes={str(first): "full-hash"},
+    )
+
+    second = tmp_path / "renamed.txt"
+    first.rename(second)
+    calls: list[int] = []
+
+    def tracking(texts, model, host, timeout):
+        calls.append(len(texts))
+        return [_embed([text], model, host, timeout)[0] for text in texts]
+
+    moved = index_module.build_index(
+        [Document(path=second, text=text)],
+        model="test-embed",
+        db_path=db,
+        embedder=tracking,
+        roots=[tmp_path],
+        content_ids={str(second): 43},
+        content_hashes={str(second): "full-hash"},
+    )
+    assert moved.added == 1
+    assert moved.removed == 1
+    assert moved.reused_chunks == 1
+    assert moved.chunks_embedded == 0
+    assert calls == []
+    assert index_module.index_info(db).documents == 1
+
+    conn = index_module._connect(db)
+    try:
+        row = conn.execute("SELECT catalog_content_id, content_hash FROM documents").fetchone()
+    finally:
+        conn.close()
+    assert row["catalog_content_id"] == 43
+    assert row["content_hash"] == "full-hash"
+
+    hits = index_module.lexical_search("mitose", db_path=db)
+    assert hits[0].path.endswith("renamed.txt")
+
+
+def test_scoped_removal_preserves_other_roots(tmp_path):
+    first_root = tmp_path / "one"
+    second_root = tmp_path / "two"
+    first_root.mkdir()
+    second_root.mkdir()
+    first = first_root / "bio.txt"
+    second = second_root / "plantes.txt"
+    first.write_text("La mitose est une division cellulaire.", encoding="utf-8")
+    second.write_text("La photosynthese convertit la lumiere.", encoding="utf-8")
+    db = tmp_path / "index.sqlite3"
+    documents = [
+        Document(path=first, text="La mitose est une division cellulaire."),
+        Document(path=second, text="La photosynthese convertit la lumiere."),
+    ]
+    index_module.build_index(
+        documents,
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        roots=[first_root, second_root],
+    )
+
+    scoped = index_module.build_index(
+        [documents[0]],
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        roots=[first_root],
+    )
+    assert scoped.removed == 0
+    assert index_module.index_info(db).documents == 2
+
+    second.unlink()
+    pruned = index_module.build_index(
+        [documents[0]],
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        roots=[first_root, second_root],
+    )
+    assert pruned.removed == 1
+    assert index_module.index_info(db).documents == 1
+    assert index_module.lexical_search("mitose", db_path=db)[0].path.endswith("bio.txt")
+    with pytest.raises(index_module.RagError, match="Aucun passage"):
+        index_module.lexical_search("photosynthese", db_path=db)
+
+
+def _create_v2_index(db: Path, path: Path, text: str, vector: list[float]) -> None:
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL UNIQUE,
+                text_hash TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                mtime REAL NOT NULL DEFAULT 0,
+                chunks INTEGER NOT NULL DEFAULT 0,
+                indexed_at TEXT NOT NULL
+            );
+            CREATE TABLE chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                embedding TEXT,
+                UNIQUE(document_id, ordinal)
+            );
+            """
+        )
+        chunk = index_module.chunk_text(text)[0]
+        conn.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [
+                ("index_version", "2"),
+                ("embed_model", "test-embed"),
+                ("dimensions", str(len(vector))),
+            ],
+        )
+        cursor = conn.execute(
+            "INSERT INTO documents (path, text_hash, size, mtime, chunks, indexed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                index_module._normalize_path(path),
+                index_module._hash_text(text),
+                path.stat().st_size,
+                path.stat().st_mtime,
+                1,
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO chunks (document_id, ordinal, text, embedding) VALUES (?, ?, ?, ?)",
+            (
+                cursor.lastrowid,
+                0,
+                chunk,
+                json.dumps(vector, separators=(",", ":")),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_v2_index_migration_reuses_embeddings(tmp_path):
+    path = tmp_path / "bio.txt"
+    text = "La mitose est une division cellulaire."
+    path.write_text(text, encoding="utf-8")
+    db = tmp_path / "index.sqlite3"
+    _create_v2_index(db, path, text, [1.0, 0.0, 0.0])
+
+    calls: list[int] = []
+
+    def tracking(texts, model, host, timeout):
+        calls.append(len(texts))
+        return [_embed([text], model, host, timeout)[0] for text in texts]
+
+    stats = index_module.build_index(
+        [Document(path=path, text=text)],
+        model="test-embed",
+        db_path=db,
+        embedder=tracking,
+        rebuild=True,
+    )
+    assert stats.reused_chunks == 1
+    assert stats.chunks_embedded == 0
+    assert calls == []
+    assert index_module.index_info(db).model == "test-embed"
+
+    conn = index_module._connect(db)
+    try:
+        version = conn.execute("SELECT value FROM meta WHERE key = 'index_version'").fetchone()[
+            "value"
+        ]
+        cached = conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0]
+        chunk_hash = conn.execute("SELECT chunk_hash FROM chunks").fetchone()["chunk_hash"]
+    finally:
+        conn.close()
+    assert version == index_module.INDEX_VERSION
+    assert cached == 1
+    assert chunk_hash
+
+
 def test_lexical_stage_without_embeddings(tmp_path):
     db = tmp_path / "index.sqlite3"
     stats = index_module.build_index(_documents(), model="test-embed", db_path=db, semantic=False)
@@ -227,6 +424,15 @@ def test_build_model_change_rebuilds_and_batches(tmp_path):
     )
     assert rebuilt.added == 2
     assert rebuilt.chunks_indexed == 2
+    assert rebuilt.chunks_embedded == 0
+    assert rebuilt.reused_chunks == 2
+
+    conn = index_module._connect(db)
+    try:
+        conn.execute("DELETE FROM embedding_cache")
+        conn.commit()
+    finally:
+        conn.close()
 
     calls: list[int] = []
 

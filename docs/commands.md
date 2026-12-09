@@ -202,24 +202,43 @@ local chat model. Prints Markdown by default.
 | `--out PATH` | Write the Markdown deck to a file. |
 | `--json PATH` | Write the structured deck as JSON. |
 
+### `trove catalog`
+
+Manages the versioned file catalog. Snapshots are linear; `revert` creates a new
+snapshot and never modifies user files. Active entries link to content rows, and
+full hashes are computed on demand (`hash`/`verify`) or during `build --verify`.
+
+| Command | Meaning |
+| --- | --- |
+| `catalog build [paths...]` | Create a snapshot; `--verify` hashes files, `--prune/--no-prune`. |
+| `catalog list` / `show [ID]` / `current` | Inspect snapshots and active entries. |
+| `catalog diff LEFT [RIGHT]` | Compare two snapshots. |
+| `catalog revert ID` | Restore a past view as a new snapshot. |
+| `catalog hash [paths...]` / `verify` | Compute full content hashes and mark entries verified. |
+| `catalog gc` | Remove abandoned snapshots and unreferenced content rows. |
+
 ### `trove index [paths...]`
 
 Builds or updates the local SQLite retrieval index in independent stages:
 catalog snapshot, lexical FTS5 index and semantic embeddings. Unchanged
-documents are skipped; changed documents are re-lexicalized and re-embedded. A
-changed embedding model, or `--rebuild`, rebuilds the index. If Ollama is
-unavailable or `--no-semantic` is used, the lexical index is still built and
-`ask` falls back to it.
+documents are skipped; changed documents are re-lexicalized and re-embedded.
+Embeddings are cached by model and chunk content, so renames/moves under the
+scanned roots and later `--rebuild` runs reuse vectors instead of recomputing
+them. Documents that disappeared from a fully scanned root are removed from the
+index; pruning is disabled when `--max-files` truncates the scan or
+`--no-recursive` is used. A changed embedding model still rebuilds embeddings.
+If Ollama is unavailable or `--no-semantic` is used, the lexical index is still
+built and `ask` falls back to it.
 
 | Option | Meaning |
 | --- | --- |
 | `--model STR` | Embedding model (default from config). |
 | `--recursive/--no-recursive` | Walk subfolders. |
 | `--max-files INT` | Maximum documents (default `500`). |
-| `--rebuild` | Rebuild the whole index. |
+| `--rebuild` | Rebuild the whole index; cached embeddings are still reused. |
 | `--semantic/--no-semantic` | Compute local embeddings (default: on). |
 | `--budget SECONDS` | Stop the semantic stage after this many seconds (`0` = no limit). |
-| `--json PATH` | Write statistics, coverage and stage status as JSON. |
+| `--json PATH` | Write statistics, coverage, removals, embedding reuse and stages as JSON. |
 
 ### `trove ask QUESTION`
 

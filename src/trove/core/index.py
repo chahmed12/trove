@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import time
@@ -25,7 +26,7 @@ from trove.core import revise as revise_mod
 from trove.core.config import data_dir
 from trove.core.organize import Document
 
-INDEX_VERSION = "2"
+INDEX_VERSION = "3"
 DEFAULT_EMBED_TIMEOUT = 60.0
 DEFAULT_CHAT_TIMEOUT = 120.0
 DEFAULT_TOP = 5
@@ -35,6 +36,7 @@ MAX_DOC_CHARS = 200_000
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 200
 EMBED_BATCH = 32
+CACHE_LOOKUP_BATCH = 500
 SNIPPET_DISPLAY = 280
 
 EmbeddingFn = Callable[[Sequence[str], str, str, float], list[list[float]]]
@@ -49,6 +51,8 @@ CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,
     text_hash TEXT NOT NULL,
+    catalog_content_id INTEGER,
+    content_hash TEXT,
     size INTEGER NOT NULL DEFAULT 0,
     mtime REAL NOT NULL DEFAULT 0,
     chunks INTEGER NOT NULL DEFAULT 0,
@@ -59,6 +63,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL,
     text TEXT NOT NULL,
+    chunk_hash TEXT,
     embedding TEXT,
     UNIQUE(document_id, ordinal)
 );
@@ -68,6 +73,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     path UNINDEXED,
     text,
     tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    model TEXT NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    embedding TEXT NOT NULL,
+    last_used TEXT NOT NULL,
+    PRIMARY KEY (model, chunk_hash)
 );
 CREATE TABLE IF NOT EXISTS index_stages (
     stage TEXT PRIMARY KEY,
@@ -112,8 +125,11 @@ class IndexStats:
     documents_scanned: int = 0
     added: int = 0
     updated: int = 0
+    removed: int = 0
     skipped: int = 0
     chunks_indexed: int = 0
+    chunks_embedded: int = 0
+    reused_chunks: int = 0
     chunks_total: int = 0
     embedded_chunks: int = 0
     semantic_skipped: bool = False
@@ -130,8 +146,11 @@ class IndexStats:
             "documents_scanned": self.documents_scanned,
             "added": self.added,
             "updated": self.updated,
+            "removed": self.removed,
             "skipped": self.skipped,
             "chunks_indexed": self.chunks_indexed,
+            "chunks_embedded": self.chunks_embedded,
+            "reused_chunks": self.reused_chunks,
             "chunks_total": self.chunks_total,
             "embedded_chunks": self.embedded_chunks,
             "semantic_skipped": self.semantic_skipped,
@@ -191,12 +210,65 @@ class _PendingDocument:
     path: str
     text_hash: str
     chunks: list[str]
+    catalog_content_id: int | None = None
+    content_hash: str | None = None
+    chunk_hashes: list[str] = field(default_factory=list)
     vectors: list[list[float] | None] = field(default_factory=list)
+    reused: list[bool] = field(default_factory=list)
     write_lexical: bool = True
 
 
 def index_path() -> Path:
     return Path(data_dir()) / "index.sqlite3"
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(row["name"] == column for row in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def _upgrade_v2_columns(conn: sqlite3.Connection) -> None:
+    with conn:
+        if not _has_column(conn, "documents", "catalog_content_id"):
+            conn.execute("ALTER TABLE documents ADD COLUMN catalog_content_id INTEGER")
+        if not _has_column(conn, "documents", "content_hash"):
+            conn.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT")
+        if not _has_column(conn, "chunks", "chunk_hash"):
+            conn.execute("ALTER TABLE chunks ADD COLUMN chunk_hash TEXT")
+
+
+def _backfill_v2_cache(conn: sqlite3.Connection) -> None:
+    meta = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
+    model = meta.get("embed_model", "")
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    hashes: list[tuple[str, int]] = []
+    cache_rows: list[tuple[str, str, int, str, str]] = []
+    for row in conn.execute("SELECT id, text, embedding FROM chunks"):
+        chunk_hash = _hash_text(row["text"])
+        hashes.append((chunk_hash, int(row["id"])))
+        if not model or row["embedding"] is None:
+            continue
+        try:
+            vector = json.loads(row["embedding"])
+            dimensions = len(vector)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(vector, list) or dimensions < 1:
+            continue
+        cache_rows.append((model, chunk_hash, dimensions, row["embedding"], now))
+    with conn:
+        if hashes:
+            conn.executemany("UPDATE chunks SET chunk_hash = ? WHERE id = ?", hashes)
+        if cache_rows:
+            conn.executemany(
+                "INSERT OR REPLACE INTO embedding_cache "
+                "(model, chunk_hash, dimensions, embedding, last_used) VALUES (?, ?, ?, ?, ?)",
+                cache_rows,
+            )
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('index_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (INDEX_VERSION,),
+        )
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -207,8 +279,11 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     row = conn.execute("SELECT value FROM meta WHERE key = 'index_version'").fetchone()
     previous = row["value"] if row is not None else None
-    if previous is not None and previous != INDEX_VERSION:
+    if previous == "2":
+        _upgrade_v2_columns(conn)
+    elif previous is not None and previous != INDEX_VERSION:
         conn.executescript(
+            "DROP TABLE IF EXISTS embedding_cache;"
             "DROP TABLE IF EXISTS chunks_fts;"
             "DROP TABLE IF EXISTS chunks;"
             "DROP TABLE IF EXISTS documents;"
@@ -216,7 +291,9 @@ def _connect(path: Path) -> sqlite3.Connection:
             "DELETE FROM meta;"
         )
     conn.executescript(SCHEMA)
-    if previous is not None and previous != INDEX_VERSION:
+    if previous == "2":
+        _backfill_v2_cache(conn)
+    elif previous is not None and previous != INDEX_VERSION:
         conn.execute("INSERT INTO meta (key, value) VALUES ('migrated_from', ?)", (previous,))
         conn.commit()
     return conn
@@ -282,6 +359,63 @@ def _normalize_path(path: str | Path) -> str:
 
 def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _under_any(path: str, roots: Sequence[str]) -> bool:
+    candidate = os.path.normcase(path)
+    for root in roots:
+        normalized = os.path.normcase(root)
+        try:
+            if os.path.commonpath([candidate, normalized]) == normalized:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _load_embedding_cache(
+    conn: sqlite3.Connection, model: str, chunk_hashes: Sequence[str]
+) -> dict[str, list[float]]:
+    unique = list(dict.fromkeys(chunk_hashes))
+    cached: dict[str, list[float]] = {}
+    for start in range(0, len(unique), CACHE_LOOKUP_BATCH):
+        batch = unique[start : start + CACHE_LOOKUP_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            "SELECT chunk_hash, embedding FROM embedding_cache "
+            f"WHERE model = ? AND chunk_hash IN ({placeholders})",
+            (model, *batch),
+        )
+        for row in rows:
+            try:
+                vector = [float(value) for value in json.loads(row["embedding"])]
+            except (TypeError, ValueError):
+                continue
+            if vector:
+                cached[str(row["chunk_hash"])] = vector
+    return cached
+
+
+def _store_embedding_cache(
+    conn: sqlite3.Connection,
+    model: str,
+    chunk_hash: str,
+    vector: Sequence[float],
+    used_at: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO embedding_cache (model, chunk_hash, dimensions, embedding, last_used) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(model, chunk_hash) DO UPDATE SET "
+        "dimensions = excluded.dimensions, embedding = excluded.embedding, "
+        "last_used = excluded.last_used",
+        (
+            model,
+            chunk_hash,
+            len(vector),
+            json.dumps(list(vector), separators=(",", ":")),
+            used_at,
+        ),
+    )
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -397,6 +531,10 @@ def build_index(
     batch_size: int = EMBED_BATCH,
     budget: float | None = None,
     semantic: bool = True,
+    roots: Sequence[str | Path] | None = None,
+    prune_missing: bool = True,
+    content_ids: Mapping[str, int | None] | None = None,
+    content_hashes: Mapping[str, str | None] | None = None,
 ) -> IndexStats:
     """Build lexical and semantic index stages; unchanged documents are skipped."""
     if not model:
@@ -413,6 +551,12 @@ def build_index(
     unique: dict[str, Document] = {}
     for document in documents:
         unique.setdefault(_normalize_path(document.path), document)
+    content_id_map = {
+        _normalize_path(path): content_id for path, content_id in (content_ids or {}).items()
+    }
+    content_hash_map = {
+        _normalize_path(path): content_hash for path, content_hash in (content_hashes or {}).items()
+    }
 
     conn = _connect(target)
     try:
@@ -435,7 +579,9 @@ def build_index(
             if reset
             else {
                 row["path"]: row
-                for row in conn.execute("SELECT id, path, text_hash FROM documents")
+                for row in conn.execute(
+                    "SELECT id, path, text_hash, catalog_content_id, content_hash FROM documents"
+                )
             }
         )
 
@@ -451,6 +597,18 @@ def build_index(
                 continue
             digest = _hash_text(document.text)
             previous = existing.get(key)
+            if key in content_id_map:
+                catalog_content_id = content_id_map[key]
+            elif previous is not None and previous["catalog_content_id"] is not None:
+                catalog_content_id = int(previous["catalog_content_id"])
+            else:
+                catalog_content_id = None
+            if key in content_hash_map:
+                content_hash = content_hash_map[key]
+            elif previous is not None:
+                content_hash = str(previous["content_hash"]) if previous["content_hash"] else None
+            else:
+                content_hash = None
             if previous is not None and previous["text_hash"] == digest:
                 missing = int(
                     conn.execute(
@@ -464,6 +622,8 @@ def build_index(
                             path=key,
                             text_hash=digest,
                             chunks=chunks,
+                            catalog_content_id=catalog_content_id,
+                            content_hash=content_hash,
                             write_lexical=False,
                         )
                     )
@@ -474,10 +634,34 @@ def build_index(
                 updated += 1
             else:
                 added += 1
-            pending.append(_PendingDocument(path=key, text_hash=digest, chunks=chunks))
+            pending.append(
+                _PendingDocument(
+                    path=key,
+                    text_hash=digest,
+                    chunks=chunks,
+                    catalog_content_id=catalog_content_id,
+                    content_hash=content_hash,
+                )
+            )
 
+        removed_paths: list[str] = []
+        if not reset and prune_missing and roots:
+            active_roots = [
+                _normalize_path(root) for root in roots if Path(root).expanduser().exists()
+            ]
+            if active_roots:
+                removed_paths = sorted(
+                    path
+                    for path in existing
+                    if path not in unique and _under_any(path, active_roots)
+                )
+        removed = len(removed_paths)
+
+        cache_updates: dict[str, list[float]] = {}
         for item in pending:
+            item.chunk_hashes = [_hash_text(chunk) for chunk in item.chunks]
             item.vectors = [None] * len(item.chunks)
+            item.reused = [False] * len(item.chunks)
         embedded_total = 0
         semantic_skipped = False
         semantic_status = "ok"
@@ -488,11 +672,22 @@ def build_index(
         elif pending:
             embed_fn = embedder or organize.ollama_embed
             deadline = time.monotonic() + budget if budget else None
-            flat = [
-                (item, ordinal, chunk)
-                for item in pending
-                for ordinal, chunk in enumerate(item.chunks)
-            ]
+            cached = _load_embedding_cache(
+                conn,
+                model,
+                [chunk_hash for item in pending for chunk_hash in item.chunk_hashes],
+            )
+            flat: list[tuple[_PendingDocument, int, str, str]] = []
+            for item in pending:
+                for ordinal, (chunk, chunk_hash) in enumerate(
+                    zip(item.chunks, item.chunk_hashes, strict=True)
+                ):
+                    vector = cached.get(chunk_hash)
+                    if vector is not None:
+                        item.vectors[ordinal] = vector
+                        item.reused[ordinal] = True
+                    else:
+                        flat.append((item, ordinal, chunk, chunk_hash))
             stop_reason = ""
             for start in range(0, len(flat), batch_size):
                 if deadline is not None and time.monotonic() >= deadline:
@@ -501,7 +696,7 @@ def build_index(
                 batch = flat[start : start + batch_size]
                 try:
                     fresh = embed_fn(
-                        [chunk for _item, _ordinal, chunk in batch],
+                        [chunk for _item, _ordinal, chunk, _chunk_hash in batch],
                         model,
                         host,
                         timeout,
@@ -513,8 +708,12 @@ def build_index(
                     break
                 if len(fresh) != len(batch):
                     raise RagError("Reponse d'embedding incomplete.")
-                for (item, ordinal, _chunk), embedding in zip(batch, fresh, strict=True):
-                    item.vectors[ordinal] = [float(value) for value in embedding]
+                for (item, ordinal, _chunk, chunk_hash), embedding in zip(
+                    batch, fresh, strict=True
+                ):
+                    vector = [float(value) for value in embedding]
+                    item.vectors[ordinal] = vector
+                    cache_updates[chunk_hash] = vector
 
             if stop_reason:
                 semantic_skipped = True
@@ -528,6 +727,7 @@ def build_index(
                     if any(candidate is None for candidate in item.vectors):
                         item.write_lexical = False
                         item.vectors = []
+                        item.reused = []
 
         dimensions = 0
         written_items = [item for item in pending if item.write_lexical or item.vectors]
@@ -542,6 +742,13 @@ def build_index(
         embedded_total = sum(
             1 for item in written_items for candidate in item.vectors if candidate is not None
         )
+        reused_total = sum(
+            1
+            for item in written_items
+            for candidate, reused in zip(item.vectors, item.reused, strict=True)
+            if candidate is not None and reused
+        )
+        fresh_total = embedded_total - reused_total
         if dimensions < 1 and embedded_total:
             raise RagError("Dimensions d'embedding incoherentes.")
         if semantic_skipped:
@@ -557,6 +764,15 @@ def build_index(
                 conn.execute("DELETE FROM documents")
                 conn.execute("DELETE FROM index_stages")
                 conn.execute("DELETE FROM meta")
+            if removed_paths:
+                conn.executemany(
+                    "DELETE FROM chunks_fts WHERE path = ?",
+                    [(path,) for path in removed_paths],
+                )
+                conn.executemany(
+                    "DELETE FROM documents WHERE path = ?",
+                    [(path,) for path in removed_paths],
+                )
             for item in pending:
                 if not item.write_lexical and not item.vectors:
                     continue
@@ -572,21 +788,33 @@ def build_index(
                     size = 0
                     mtime = 0.0
                 cursor = conn.execute(
-                    "INSERT INTO documents (path, text_hash, size, mtime, chunks, indexed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (item.path, item.text_hash, size, mtime, len(item.chunks), now),
+                    "INSERT INTO documents "
+                    "(path, text_hash, catalog_content_id, content_hash, size, mtime, chunks, "
+                    "indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item.path,
+                        item.text_hash,
+                        item.catalog_content_id,
+                        item.content_hash,
+                        size,
+                        mtime,
+                        len(item.chunks),
+                        now,
+                    ),
                 )
                 document_id = cursor.lastrowid
-                for ordinal, (chunk, stored) in enumerate(
-                    zip(item.chunks, item.vectors, strict=True)
+                for ordinal, (chunk, chunk_hash, stored) in enumerate(
+                    zip(item.chunks, item.chunk_hashes, item.vectors, strict=True)
                 ):
                     chunk_cursor = conn.execute(
-                        "INSERT INTO chunks (document_id, ordinal, text, embedding) "
-                        "VALUES (?, ?, ?, ?)",
+                        "INSERT INTO chunks "
+                        "(document_id, ordinal, text, chunk_hash, embedding) "
+                        "VALUES (?, ?, ?, ?, ?)",
                         (
                             document_id,
                             ordinal,
                             chunk,
+                            chunk_hash,
                             json.dumps(stored, separators=(",", ":"))
                             if stored is not None
                             else None,
@@ -596,6 +824,8 @@ def build_index(
                         "INSERT INTO chunks_fts (chunk_id, path, text) VALUES (?, ?, ?)",
                         (chunk_cursor.lastrowid, item.path, chunk),
                     )
+            for chunk_hash, vector in cache_updates.items():
+                _store_embedding_cache(conn, model, chunk_hash, vector, now)
             _set_meta(conn, "index_version", INDEX_VERSION)
             _set_meta(conn, "embed_model", model)
             _set_meta(conn, "built_at", now)
@@ -612,7 +842,12 @@ def build_index(
                 conn,
                 "lexical",
                 "ok",
-                {"documents": len(pending), "chunks": lexical_chunks},
+                {
+                    "documents": len(pending),
+                    "chunks": lexical_chunks,
+                    "removed": removed,
+                    "reused": reused_total,
+                },
             )
             _set_stage(
                 conn,
@@ -620,6 +855,8 @@ def build_index(
                 semantic_status,
                 {
                     "embedded": embedded_total,
+                    "computed": fresh_total,
+                    "reused": reused_total,
                     "skipped": semantic_skipped,
                 },
             )
@@ -640,8 +877,11 @@ def build_index(
         documents_scanned=len(unique),
         added=added,
         updated=updated,
+        removed=removed,
         skipped=skipped,
         chunks_indexed=embedded_total,
+        chunks_embedded=fresh_total,
+        reused_chunks=reused_total,
         chunks_total=chunks_total,
         embedded_chunks=embedded_chunks,
         semantic_skipped=semantic_skipped,

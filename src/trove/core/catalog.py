@@ -137,6 +137,18 @@ class CatalogStats:
 
 
 @dataclass
+class CatalogGC:
+    aborted_snapshots: int = 0
+    unreferenced_contents: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "aborted_snapshots": self.aborted_snapshots,
+            "unreferenced_contents": self.unreferenced_contents,
+        }
+
+
+@dataclass
 class CatalogEntry:
     id: int
     content_id: int | None
@@ -925,6 +937,45 @@ class Catalog:
             )
             for row in selected
         ]
+
+    def current_content_refs(
+        self,
+        roots: Sequence[str | Path] | None = None,
+    ) -> dict[str, tuple[int | None, str | None]]:
+        rows = self.conn.execute(
+            "SELECT e.path_display, e.content_id, c.content_hash "
+            "FROM entries e LEFT JOIN contents c ON c.id = e.content_id "
+            "WHERE e.removed_in IS NULL ORDER BY e.path_key"
+        ).fetchall()
+        keys = [_norm_key(root) for root in roots] if roots else []
+        selected = [row for row in rows if not keys or _under_any(str(row["path_display"]), keys)]
+        return {
+            str(row["path_display"]): (
+                int(row["content_id"]) if row["content_id"] is not None else None,
+                str(row["content_hash"]) if row["content_hash"] is not None else None,
+            )
+            for row in selected
+        }
+
+    def gc(self) -> CatalogGC:
+        with self.conn:
+            aborted = self.conn.execute(
+                "DELETE FROM snapshots WHERE status = 'aborted' "
+                "AND id != COALESCE((SELECT snapshot_id FROM current_snapshot WHERE id = 1), -1) "
+                "AND NOT EXISTS (SELECT 1 FROM snapshots child "
+                "WHERE child.parent_id = snapshots.id "
+                "OR child.restored_from = snapshots.id) "
+                "AND NOT EXISTS (SELECT 1 FROM entries "
+                "WHERE added_in = snapshots.id OR removed_in = snapshots.id)"
+            ).rowcount
+            contents = self.conn.execute(
+                "DELETE FROM contents WHERE id NOT IN "
+                "(SELECT content_id FROM entries WHERE content_id IS NOT NULL)"
+            ).rowcount
+        return CatalogGC(
+            aborted_snapshots=max(0, aborted),
+            unreferenced_contents=max(0, contents),
+        )
 
     def content_hash(self, content_id: int | None) -> str | None:
         return self._content_hash(content_id)

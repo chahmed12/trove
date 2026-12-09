@@ -383,10 +383,25 @@ the required tests.
 6. What exact timestamp safety window should be used per filesystem for racily
    clean detection?
 
+## Resolutions (Phase B.5)
+
+1. `content_id` is the stable integer row id in `contents`; the full hash is
+   stored separately in `contents.content_hash`.
+2. `catalog gc` removes unreferenced `contents` and aborted snapshots that are not
+   referenced by another snapshot or entry. It is explicit, never automatic.
+3. An unchanged `catalog build` returns the current snapshot as a no-op.
+4. Revert remains whole-catalog; root scoping can be added later.
+5. Deferred; full hashing stays available as `catalog hash` / `verify`.
+
+The index migrated in place from v2 to v3, preserving existing vectors and
+backfilling a content-addressed `embedding_cache` keyed by embedding model and
+chunk text. Renames and rebuilds reuse cached vectors; removed documents are
+pruned only inside fully scanned roots.
+
 ## Follow-up
 
 - Run Phase A benchmarks for both options.
 - Attach results and update this ADR to `Accepted`.
 - Implement the selected schema in Phase B.
-- Migrate the index in Phase B.5 without recomputing existing embeddings.
+- Migrate the index in Phase B.5 without recomputing existing embeddings (done).
 - Create ADR 0003 for search and vector storage when Phase C approaches.

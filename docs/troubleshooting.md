@@ -34,6 +34,17 @@ available, `ask` uses the lexical index instead.
 
 `--model` on `trove ask` selects the chat model, not the embedding model.
 
+## Renamed or removed documents
+
+`trove index` stores embeddings in a content-addressed cache keyed by embedding
+model and chunk text. Renaming or moving a document inside the scanned roots
+reuses its vectors, so the second run is fast and reports `reutilise`.
+Documents deleted from a fully scanned root are removed from the index.
+Removal is intentionally disabled when `--max-files` truncates the scan or when
+`--no-recursive` is used, to avoid deleting entries that were merely not
+visited. Run `trove index <root> --rebuild` to re-lexicalize the current view;
+cached vectors for the same model are reused.
+
 ## `No documents` or an empty index
 
 `index` only reads supported text formats (txt/md/rst/csv, PDF text and DOCX).

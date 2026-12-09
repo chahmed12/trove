@@ -1247,15 +1247,21 @@ def register(app: typer.Typer) -> None:
 
         catalog_status = ""
         catalog_detail: dict[str, object] = {}
+        content_ids: dict[str, int | None] = {}
+        content_hashes: dict[str, str | None] = {}
         try:
             with catalog_mod.Catalog() as catalog:
                 catalog_stats = catalog.build_snapshot(roots, recursive=recursive, prune=True)
+                refs = catalog.current_content_refs(roots)
             catalog_status = "ok"
             catalog_detail = {
                 "snapshot": catalog_stats.snapshot_id,
                 "created": catalog_stats.created,
                 "scanned": catalog_stats.scanned,
             }
+            for path, (content_id, content_hash) in refs.items():
+                content_ids[path] = content_id
+                content_hashes[path] = content_hash
             for warning in catalog_stats.warnings:
                 console.print(f"[yellow]{warning}[/yellow]")
         except (catalog_mod.CatalogError, OSError) as exc:
@@ -1274,6 +1280,8 @@ def register(app: typer.Typer) -> None:
 
         embed_model = model or str(cfg["ai"]["embed_model"])
         console.print(f"Indexation avec [cyan]{embed_model}[/cyan] · {len(documents)} document(s)")
+        limit_hit = any("limite" in warning.lower() for warning in warnings)
+        prune_missing = recursive and not limit_hit
         try:
             stats = index_mod.build_index(
                 documents,
@@ -1282,6 +1290,9 @@ def register(app: typer.Typer) -> None:
                 rebuild=rebuild,
                 semantic=semantic,
                 budget=budget or None,
+                roots=roots if prune_missing else None,
+                content_ids=content_ids,
+                content_hashes=content_hashes,
             )
         except organize_mod.EmbeddingError as exc:
             console.print(f"[red]Indexation impossible[/red] : {exc}")
@@ -1301,9 +1312,15 @@ def register(app: typer.Typer) -> None:
         for warning in stats.warnings:
             console.print(f"[yellow]{warning}[/yellow]")
         coverage = f"{stats.coverage:.0%}"
+        reuse = (
+            f" · {stats.reused_chunks} reutilise(s) · {stats.chunks_embedded} calcule(s)"
+            if stats.reused_chunks
+            else ""
+        )
+        removed = f" · {stats.removed} retire(s)" if stats.removed else ""
         console.print(
-            f"[green]{stats.chunks_indexed} bloc(s) indexes[/green] · "
-            f"{stats.added} ajoute(s) · {stats.updated} mis a jour · "
+            f"[green]{stats.chunks_indexed} bloc(s) indexes[/green]{reuse} · "
+            f"{stats.added} ajoute(s) · {stats.updated} mis a jour{removed} · "
             f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s) · "
             f"couverture {coverage}"
         )
@@ -1335,8 +1352,11 @@ def register(app: typer.Typer) -> None:
                     "documents": stats.documents_scanned,
                     "added": stats.added,
                     "updated": stats.updated,
+                    "removed": stats.removed,
                     "skipped": stats.skipped,
                     "chunks": stats.chunks_total,
+                    "reused": stats.reused_chunks,
+                    "computed": stats.chunks_embedded,
                     "coverage": round(stats.coverage, 4),
                     "semantic_skipped": stats.semantic_skipped,
                 }

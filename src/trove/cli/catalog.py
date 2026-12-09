@@ -259,4 +259,17 @@ def register(app: typer.Typer) -> None:
         """Force full hashes and mark entries verified."""
         hash_entries(paths, json_out)
 
+    @catalog_app.command("gc")
+    def gc(
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire les statistiques JSON."),
+    ) -> None:
+        """Remove abandoned snapshots and unreferenced content rows."""
+        with catalog_mod.Catalog() as catalog:
+            stats = catalog.gc()
+        console.print(
+            f"[green]GC catalogue[/green] : {stats.aborted_snapshots} snapshot(s) abandonne(s), "
+            f"{stats.unreferenced_contents} contenu(s) non reference(s)."
+        )
+        _write_json(json_out, stats.to_dict())
+
     app.add_typer(catalog_app, name="catalog")
