@@ -204,10 +204,12 @@ local chat model. Prints Markdown by default.
 
 ### `trove index [paths...]`
 
-Builds or updates the local SQLite retrieval index. Unchanged documents are
-skipped; changed documents are re-embedded. A changed embedding model, or
-`--rebuild`, rebuilds the index. A failed embedding leaves the previous index
-untouched.
+Builds or updates the local SQLite retrieval index in independent stages:
+catalog snapshot, lexical FTS5 index and semantic embeddings. Unchanged
+documents are skipped; changed documents are re-lexicalized and re-embedded. A
+changed embedding model, or `--rebuild`, rebuilds the index. If Ollama is
+unavailable or `--no-semantic` is used, the lexical index is still built and
+`ask` falls back to it.
 
 | Option | Meaning |
 | --- | --- |
@@ -215,12 +217,16 @@ untouched.
 | `--recursive/--no-recursive` | Walk subfolders. |
 | `--max-files INT` | Maximum documents (default `500`). |
 | `--rebuild` | Rebuild the whole index. |
-| `--json PATH` | Write statistics as JSON. |
+| `--semantic/--no-semantic` | Compute local embeddings (default: on). |
+| `--budget SECONDS` | Stop the semantic stage after this many seconds (`0` = no limit). |
+| `--json PATH` | Write statistics, coverage and stage status as JSON. |
 
 ### `trove ask QUESTION`
 
 Embeds the question locally, retrieves the closest index blocks and asks a local
-chat model to answer only from those passages with numbered `[1]` citations.
+chat model to answer only from those passages with numbered `[1]` citations. If
+the semantic index or embedding model is unavailable, retrieval falls back to the
+FTS5 lexical index built by `trove index`.
 
 | Option | Meaning |
 | --- | --- |

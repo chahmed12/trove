@@ -142,6 +142,77 @@ def test_build_incremental_skip_and_update(tmp_path):
     assert "mise a jour" in hits[0].text
 
 
+def test_lexical_stage_without_embeddings(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(_documents(), model="test-embed", db_path=db, semantic=False)
+    assert stats.added == 2
+    assert stats.chunks_indexed == 0
+    assert stats.chunks_total == 2
+    assert stats.embedded_chunks == 0
+    assert stats.coverage == 0.0
+    assert stats.semantic_skipped
+    assert stats.stages["lexical"] == "ok"
+    assert stats.stages["semantic"] == "skipped"
+
+    info = index_module.index_info(db)
+    assert info.embedded_chunks == 0
+    assert info.coverage == 0.0
+    assert info.stages["semantic"] == "skipped"
+
+    hits = index_module.lexical_search("mitose", db_path=db)
+    assert hits[0].path.endswith("bio.txt")
+    assert "mitose" in hits[0].text
+
+
+def test_semantic_stage_fills_existing_lexical_index(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    index_module.build_index(_documents(), model="test-embed", db_path=db, semantic=False)
+    stats = index_module.build_index(_documents(), model="test-embed", db_path=db, embedder=_embed)
+    assert stats.added == 0
+    assert stats.updated == 0
+    assert stats.skipped == 0
+    assert stats.chunks_indexed == 2
+    assert stats.embedded_chunks == 2
+    assert stats.coverage == 1.0
+    assert stats.stages["semantic"] == "ok"
+    assert index_module.index_info(db).embedded_chunks == 2
+
+
+def test_semantic_budget_stops_with_partial_coverage(tmp_path, monkeypatch):
+    values = iter([0.0, 0.0, 10.0])
+    monkeypatch.setattr(index_module.time, "monotonic", lambda: next(values))
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(
+        _documents(),
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        batch_size=1,
+        budget=0.5,
+    )
+    assert stats.chunks_indexed == 1
+    assert stats.embedded_chunks == 1
+    assert stats.coverage == 0.5
+    assert stats.semantic_skipped
+    assert stats.stages["semantic"] == "partial"
+    assert index_module.lexical_search("photosynthese", db_path=db)
+
+
+def test_semantic_ollama_unavailable_keeps_lexical_index(tmp_path, monkeypatch):
+    def boom(texts, model, host, timeout):
+        raise index_module.organize.EmbeddingError("down")
+
+    monkeypatch.setattr(index_module.organize, "ollama_embed", boom)
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(_documents(), model="test-embed", db_path=db)
+    assert stats.chunks_total == 2
+    assert stats.embedded_chunks == 0
+    assert stats.semantic_skipped
+    assert stats.stages["semantic"] == "skipped"
+    assert any("incomplete" in warning for warning in stats.warnings)
+    assert index_module.lexical_search("mitose", db_path=db)
+
+
 def test_build_model_change_rebuilds_and_batches(tmp_path):
     db, _ = _build(tmp_path)
     changed = index_module.build_index(

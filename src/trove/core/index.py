@@ -14,6 +14,7 @@ import json
 import math
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from trove.core import revise as revise_mod
 from trove.core.config import data_dir
 from trove.core.organize import Document
 
-INDEX_VERSION = "1"
+INDEX_VERSION = "2"
 DEFAULT_EMBED_TIMEOUT = 60.0
 DEFAULT_CHAT_TIMEOUT = 120.0
 DEFAULT_TOP = 5
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,
-    sha256 TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
     size INTEGER NOT NULL DEFAULT 0,
     mtime REAL NOT NULL DEFAULT 0,
     chunks INTEGER NOT NULL DEFAULT 0,
@@ -58,10 +59,22 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL,
     text TEXT NOT NULL,
-    embedding TEXT NOT NULL,
+    embedding TEXT,
     UNIQUE(document_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_document ON chunks(document_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    path UNINDEXED,
+    text,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS index_stages (
+    stage TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 
@@ -102,6 +115,11 @@ class IndexStats:
     skipped: int = 0
     chunks_indexed: int = 0
     chunks_total: int = 0
+    embedded_chunks: int = 0
+    semantic_skipped: bool = False
+    semantic_skipped_chunks: int = 0
+    coverage: float = 0.0
+    stages: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
@@ -115,6 +133,11 @@ class IndexStats:
             "skipped": self.skipped,
             "chunks_indexed": self.chunks_indexed,
             "chunks_total": self.chunks_total,
+            "embedded_chunks": self.embedded_chunks,
+            "semantic_skipped": self.semantic_skipped,
+            "semantic_skipped_chunks": self.semantic_skipped_chunks,
+            "coverage": round(self.coverage, 4),
+            "stages": dict(self.stages),
             "warnings": list(self.warnings),
         }
 
@@ -125,8 +148,11 @@ class IndexInfo:
     exists: bool
     documents: int = 0
     chunks: int = 0
+    embedded_chunks: int = 0
+    coverage: float = 0.0
     model: str = ""
     built_at: str = ""
+    stages: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -134,8 +160,11 @@ class IndexInfo:
             "exists": self.exists,
             "documents": self.documents,
             "chunks": self.chunks,
+            "embedded_chunks": self.embedded_chunks,
+            "coverage": round(self.coverage, 4),
             "model": self.model,
             "built_at": self.built_at,
+            "stages": dict(self.stages),
         }
 
 
@@ -160,9 +189,10 @@ class Answer:
 @dataclass
 class _PendingDocument:
     path: str
-    sha256: str
+    text_hash: str
     chunks: list[str]
-    vectors: list[list[float]] = field(default_factory=list)
+    vectors: list[list[float] | None] = field(default_factory=list)
+    write_lexical: bool = True
 
 
 def index_path() -> Path:
@@ -174,7 +204,21 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    row = conn.execute("SELECT value FROM meta WHERE key = 'index_version'").fetchone()
+    previous = row["value"] if row is not None else None
+    if previous is not None and previous != INDEX_VERSION:
+        conn.executescript(
+            "DROP TABLE IF EXISTS chunks_fts;"
+            "DROP TABLE IF EXISTS chunks;"
+            "DROP TABLE IF EXISTS documents;"
+            "DROP TABLE IF EXISTS index_stages;"
+            "DELETE FROM meta;"
+        )
     conn.executescript(SCHEMA)
+    if previous is not None and previous != INDEX_VERSION:
+        conn.execute("INSERT INTO meta (key, value) VALUES ('migrated_from', ?)", (previous,))
+        conn.commit()
     return conn
 
 
@@ -188,6 +232,44 @@ def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, value),
     )
+
+
+def _set_stage(
+    conn: sqlite3.Connection,
+    stage: str,
+    status: str,
+    detail: Mapping[str, object] | None = None,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO index_stages (stage, status, updated_at, detail) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(stage) DO UPDATE SET status = excluded.status, "
+        "updated_at = excluded.updated_at, detail = excluded.detail",
+        (stage, status, now, json.dumps(dict(detail or {}), separators=(",", ":"))),
+    )
+
+
+def _read_stages(conn: sqlite3.Connection) -> dict[str, str]:
+    return {
+        row["stage"]: row["status"]
+        for row in conn.execute("SELECT stage, status FROM index_stages")
+    }
+
+
+def record_stage(
+    stage: str,
+    status: str,
+    detail: Mapping[str, object] | None = None,
+    db_path: Path | None = None,
+) -> None:
+    """Record the status of an independent pipeline stage."""
+    target = Path(db_path) if db_path is not None else index_path()
+    conn = _connect(target)
+    try:
+        with conn:
+            _set_stage(conn, stage, status, detail)
+    finally:
+        conn.close()
 
 
 def _normalize_path(path: str | Path) -> str:
@@ -313,14 +395,18 @@ def build_index(
     timeout: float = DEFAULT_EMBED_TIMEOUT,
     embedder: EmbeddingFn | None = None,
     batch_size: int = EMBED_BATCH,
+    budget: float | None = None,
+    semantic: bool = True,
 ) -> IndexStats:
-    """Build or update the local index; unchanged documents are skipped."""
+    """Build lexical and semantic index stages; unchanged documents are skipped."""
     if not model:
         raise RagError("Modele d'embedding requis.")
     if not documents:
         raise RagError("Aucun document a indexer.")
     if batch_size < 1:
         raise RagError("Taille de lot invalide.")
+    if budget is not None and budget < 0:
+        raise RagError("Budget invalide.")
 
     target = Path(db_path) if db_path is not None else index_path()
     warnings: list[str] = []
@@ -332,6 +418,9 @@ def build_index(
     try:
         meta = _read_meta(conn)
         reset = rebuild
+        if meta.get("migrated_from"):
+            reset = True
+            warnings.append("Ancien format d'index detecte : reconstruction complete.")
         if not reset and meta.get("index_version") not in (None, INDEX_VERSION):
             reset = True
             warnings.append("Ancien format d'index detecte : reconstruction complete.")
@@ -345,8 +434,8 @@ def build_index(
             {}
             if reset
             else {
-                row["path"]: row["sha256"]
-                for row in conn.execute("SELECT path, sha256 FROM documents")
+                row["path"]: row
+                for row in conn.execute("SELECT id, path, text_hash FROM documents")
             }
         )
 
@@ -361,41 +450,119 @@ def build_index(
                 warnings.append(f"{document.path.name}: document vide, ignore.")
                 continue
             digest = _hash_text(document.text)
-            if existing.get(key) == digest:
-                skipped += 1
+            previous = existing.get(key)
+            if previous is not None and previous["text_hash"] == digest:
+                missing = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM chunks WHERE document_id = ? AND embedding IS NULL",
+                        (previous["id"],),
+                    ).fetchone()[0]
+                )
+                if missing and semantic:
+                    pending.append(
+                        _PendingDocument(
+                            path=key,
+                            text_hash=digest,
+                            chunks=chunks,
+                            write_lexical=False,
+                        )
+                    )
+                else:
+                    skipped += 1
                 continue
-            if key in existing:
+            if previous is not None:
                 updated += 1
             else:
                 added += 1
-            pending.append(_PendingDocument(path=key, sha256=digest, chunks=chunks))
+            pending.append(_PendingDocument(path=key, text_hash=digest, chunks=chunks))
 
-        flat = [chunk for item in pending for chunk in item.chunks]
-        vectors: list[list[float]] = []
-        if flat:
+        for item in pending:
+            item.vectors = [None] * len(item.chunks)
+        embedded_total = 0
+        semantic_skipped = False
+        semantic_status = "ok"
+        if pending and not semantic:
+            semantic_skipped = True
+            semantic_status = "skipped"
+            warnings.append("Etape semantique desactivee : index lexical seulement.")
+        elif pending:
             embed_fn = embedder or organize.ollama_embed
+            deadline = time.monotonic() + budget if budget else None
+            flat = [
+                (item, ordinal, chunk)
+                for item in pending
+                for ordinal, chunk in enumerate(item.chunks)
+            ]
+            stop_reason = ""
             for start in range(0, len(flat), batch_size):
+                if deadline is not None and time.monotonic() >= deadline:
+                    stop_reason = "budget"
+                    break
                 batch = flat[start : start + batch_size]
-                fresh = embed_fn(batch, model, host, timeout)
+                try:
+                    fresh = embed_fn(
+                        [chunk for _item, _ordinal, chunk in batch],
+                        model,
+                        host,
+                        timeout,
+                    )
+                except organize.EmbeddingError as exc:
+                    if embedder is not None:
+                        raise
+                    stop_reason = f"ollama: {exc}"
+                    break
                 if len(fresh) != len(batch):
                     raise RagError("Reponse d'embedding incomplete.")
-                vectors.extend([[float(value) for value in vector] for vector in fresh])
-            dimensions = len(vectors[0])
-            if dimensions < 1 or any(len(vector) != dimensions for vector in vectors):
-                raise RagError("Dimensions d'embedding incoherentes.")
-            position = 0
-            for item in pending:
-                count = len(item.chunks)
-                item.vectors = vectors[position : position + count]
-                position += count
+                for (item, ordinal, _chunk), embedding in zip(batch, fresh, strict=True):
+                    item.vectors[ordinal] = [float(value) for value in embedding]
+
+            if stop_reason:
+                semantic_skipped = True
+                warnings.append(
+                    "Etape semantique incomplete "
+                    f"({stop_reason}) : les passages restants restent lexicaux."
+                )
+                for item in pending:
+                    if item.write_lexical:
+                        continue
+                    if any(candidate is None for candidate in item.vectors):
+                        item.write_lexical = False
+                        item.vectors = []
+
+        dimensions = 0
+        written_items = [item for item in pending if item.write_lexical or item.vectors]
+        for item in written_items:
+            for candidate in item.vectors:
+                if candidate is None:
+                    continue
+                if dimensions == 0:
+                    dimensions = len(candidate)
+                elif len(candidate) != dimensions:
+                    raise RagError("Dimensions d'embedding incoherentes.")
+        embedded_total = sum(
+            1 for item in written_items for candidate in item.vectors if candidate is not None
+        )
+        if dimensions < 1 and embedded_total:
+            raise RagError("Dimensions d'embedding incoherentes.")
+        if semantic_skipped:
+            semantic_status = "partial" if embedded_total else "skipped"
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        written = False
+        lexical_chunks = 0
         with conn:
             if reset:
+                conn.execute("DELETE FROM chunks_fts")
                 conn.execute("DELETE FROM chunks")
                 conn.execute("DELETE FROM documents")
+                conn.execute("DELETE FROM index_stages")
                 conn.execute("DELETE FROM meta")
             for item in pending:
+                if not item.write_lexical and not item.vectors:
+                    continue
+                written = True
+                lexical_chunks += len(item.chunks)
+                conn.execute("DELETE FROM chunks_fts WHERE path = ?", (item.path,))
                 conn.execute("DELETE FROM documents WHERE path = ?", (item.path,))
                 try:
                     stat = Path(item.path).stat()
@@ -405,35 +572,67 @@ def build_index(
                     size = 0
                     mtime = 0.0
                 cursor = conn.execute(
-                    "INSERT INTO documents (path, sha256, size, mtime, chunks, indexed_at) "
+                    "INSERT INTO documents (path, text_hash, size, mtime, chunks, indexed_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (item.path, item.sha256, size, mtime, len(item.chunks), now),
+                    (item.path, item.text_hash, size, mtime, len(item.chunks), now),
                 )
                 document_id = cursor.lastrowid
-                conn.executemany(
-                    "INSERT INTO chunks (document_id, ordinal, text, embedding) "
-                    "VALUES (?, ?, ?, ?)",
-                    [
+                for ordinal, (chunk, stored) in enumerate(
+                    zip(item.chunks, item.vectors, strict=True)
+                ):
+                    chunk_cursor = conn.execute(
+                        "INSERT INTO chunks (document_id, ordinal, text, embedding) "
+                        "VALUES (?, ?, ?, ?)",
                         (
                             document_id,
                             ordinal,
                             chunk,
-                            json.dumps(vector, separators=(",", ":")),
-                        )
-                        for ordinal, (chunk, vector) in enumerate(
-                            zip(item.chunks, item.vectors, strict=True)
-                        )
-                    ],
-                )
+                            json.dumps(stored, separators=(",", ":"))
+                            if stored is not None
+                            else None,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO chunks_fts (chunk_id, path, text) VALUES (?, ?, ?)",
+                        (chunk_cursor.lastrowid, item.path, chunk),
+                    )
             _set_meta(conn, "index_version", INDEX_VERSION)
             _set_meta(conn, "embed_model", model)
-            _set_meta(conn, "dimensions", str(len(vectors[0]) if vectors else 0))
             _set_meta(conn, "built_at", now)
+            if dimensions:
+                _set_meta(conn, "dimensions", str(dimensions))
+            elif reset:
+                _set_meta(conn, "dimensions", "0")
+            if written:
+                _set_meta(conn, "lexical_built_at", now)
+            if embedded_total:
+                _set_meta(conn, "semantic_built_at", now)
+            _set_meta(conn, "semantic_skipped", "1" if semantic_skipped else "0")
+            _set_stage(
+                conn,
+                "lexical",
+                "ok",
+                {"documents": len(pending), "chunks": lexical_chunks},
+            )
+            _set_stage(
+                conn,
+                "semantic",
+                semantic_status,
+                {
+                    "embedded": embedded_total,
+                    "skipped": semantic_skipped,
+                },
+            )
 
         chunks_total = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        embedded_chunks = int(
+            conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
+        )
+        stages = _read_stages(conn)
     finally:
         conn.close()
 
+    coverage = embedded_chunks / chunks_total if chunks_total else 0.0
     return IndexStats(
         path=str(target),
         model=model,
@@ -442,8 +641,13 @@ def build_index(
         added=added,
         updated=updated,
         skipped=skipped,
-        chunks_indexed=len(flat),
+        chunks_indexed=embedded_total,
         chunks_total=chunks_total,
+        embedded_chunks=embedded_chunks,
+        semantic_skipped=semantic_skipped,
+        semantic_skipped_chunks=max(0, chunks_total - embedded_chunks),
+        coverage=coverage,
+        stages=stages,
         warnings=warnings,
     )
 
@@ -457,6 +661,10 @@ def index_info(db_path: Path | None = None) -> IndexInfo:
         meta = _read_meta(conn)
         documents = int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
         chunks = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        embedded_chunks = int(
+            conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
+        )
+        stages = _read_stages(conn)
     finally:
         conn.close()
     return IndexInfo(
@@ -464,8 +672,11 @@ def index_info(db_path: Path | None = None) -> IndexInfo:
         exists=True,
         documents=documents,
         chunks=chunks,
+        embedded_chunks=embedded_chunks,
+        coverage=embedded_chunks / chunks if chunks else 0.0,
         model=meta.get("embed_model", ""),
         built_at=meta.get("built_at", ""),
+        stages=stages,
     )
 
 
@@ -529,6 +740,55 @@ def search(
         )
     if not hits:
         raise RagError("Aucun passage exploitable dans l'index.")
+    hits.sort(key=lambda hit: (-hit.score, hit.path, hit.ordinal))
+    return hits[: max(1, top_k)]
+
+
+_FTS_TOKEN = re.compile(r"[\w]+", re.UNICODE)
+
+
+def _fts_query(question: str) -> str:
+    tokens = [token for token in _FTS_TOKEN.findall(question) if len(token) > 1]
+    if not tokens:
+        raise RagError("Question vide ou sans terme exploitable.")
+    return " OR ".join(f'"{token}"' for token in tokens)
+
+
+def lexical_search(
+    question: str,
+    db_path: Path | None = None,
+    top_k: int = DEFAULT_TOP,
+) -> list[SearchHit]:
+    """Search the FTS5 lexical index without calling Ollama."""
+    if not question.strip():
+        raise RagError("Question vide.")
+    target = Path(db_path) if db_path is not None else index_path()
+    if not target.exists():
+        raise RagError("Index introuvable. Lance : trove index <dossier>.")
+
+    conn = _connect(target)
+    try:
+        rows = conn.execute(
+            "SELECT f.chunk_id, f.path, f.text, c.ordinal, bm25(chunks_fts) AS rank "
+            "FROM chunks_fts f JOIN chunks c ON c.id = f.chunk_id "
+            "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
+            (_fts_query(question), max(1, top_k)),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        raise RagError(f"Index lexical indisponible : {exc}") from None
+    finally:
+        conn.close()
+    if not rows:
+        raise RagError("Aucun passage lexical ne correspond a la question.")
+    hits = [
+        SearchHit(
+            path=row["path"],
+            text=row["text"],
+            score=-float(row["rank"]),
+            ordinal=row["ordinal"],
+        )
+        for row in rows
+    ]
     hits.sort(key=lambda hit: (-hit.score, hit.path, hit.ordinal))
     return hits[: max(1, top_k)]
 

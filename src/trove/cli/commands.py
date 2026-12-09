@@ -13,7 +13,9 @@ from rich.markup import escape
 from rich.table import Table
 
 from trove import __version__
+from trove.cli import catalog as catalog_cli
 from trove.core import archive as archive_mod
+from trove.core import catalog as catalog_mod
 from trove.core import cleaner, state
 from trove.core import dedupe as dedupe_mod
 from trove.core import index as index_mod
@@ -353,6 +355,9 @@ def register(app: typer.Typer) -> None:
         if info.exists:
             index_table.add_row("Documents", str(info.documents))
             index_table.add_row("Blocs", str(info.chunks))
+            index_table.add_row("Vectorises", str(info.embedded_chunks))
+            index_table.add_row("Couverture", f"{info.coverage:.0%}")
+            index_table.add_row("Etapes", ", ".join(f"{k}={v}" for k, v in info.stages.items()))
             index_table.add_row("Modele", info.model or "inconnu")
             index_table.add_row("Construit", info.built_at or "inconnu")
         else:
@@ -1219,17 +1224,45 @@ def register(app: typer.Typer) -> None:
             index_mod.DEFAULT_MAX_FILES, "--max-files", help="Nombre max de documents."
         ),
         rebuild: bool = typer.Option(False, "--rebuild", help="Reconstruire tout l'index."),
+        semantic: bool = typer.Option(
+            True, "--semantic/--no-semantic", help="Calculer les embeddings locaux."
+        ),
+        budget: float = typer.Option(
+            0.0, "--budget", help="Secondes max pour l'etape semantique (0 = illimite)."
+        ),
         json_out: Path | None = typer.Option(None, "--json", help="Ecrire les statistiques JSON."),
     ) -> None:
         """Index local text documents for retrieval with trove ask."""
         if max_files < 1:
             console.print("[red]--max-files doit etre >= 1.[/red]")
             raise typer.Exit(1)
+        if budget < 0:
+            console.print("[red]--budget doit etre >= 0.[/red]")
+            raise typer.Exit(1)
 
         cfg = load_config()
         roots = _roots_or_default(paths, cfg)
         if not roots:
             roots = [Path.cwd()]
+
+        catalog_status = ""
+        catalog_detail: dict[str, object] = {}
+        try:
+            with catalog_mod.Catalog() as catalog:
+                catalog_stats = catalog.build_snapshot(roots, recursive=recursive, prune=True)
+            catalog_status = "ok"
+            catalog_detail = {
+                "snapshot": catalog_stats.snapshot_id,
+                "created": catalog_stats.created,
+                "scanned": catalog_stats.scanned,
+            }
+            for warning in catalog_stats.warnings:
+                console.print(f"[yellow]{warning}[/yellow]")
+        except (catalog_mod.CatalogError, OSError) as exc:
+            console.print(f"[yellow]Catalogue ignore[/yellow] : {exc}")
+            catalog_status = "failed"
+            catalog_detail = {"error": str(exc)}
+
         documents, warnings = index_mod.collect_files(
             roots, recursive=recursive, max_files=max_files
         )
@@ -1247,6 +1280,8 @@ def register(app: typer.Typer) -> None:
                 model=embed_model,
                 host=str(cfg["ai"]["host"]),
                 rebuild=rebuild,
+                semantic=semantic,
+                budget=budget or None,
             )
         except organize_mod.EmbeddingError as exc:
             console.print(f"[red]Indexation impossible[/red] : {exc}")
@@ -1259,12 +1294,21 @@ def register(app: typer.Typer) -> None:
             console.print(f"[red]Indexation impossible[/red] : {exc}")
             raise typer.Exit(1) from None
 
+        if catalog_status:
+            index_mod.record_stage("catalog", catalog_status, catalog_detail)
+            stats.stages = index_mod.index_info(Path(stats.path)).stages
+
         for warning in stats.warnings:
             console.print(f"[yellow]{warning}[/yellow]")
+        coverage = f"{stats.coverage:.0%}"
         console.print(
             f"[green]{stats.chunks_indexed} bloc(s) indexes[/green] · "
             f"{stats.added} ajoute(s) · {stats.updated} mis a jour · "
-            f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s)"
+            f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s) · "
+            f"couverture {coverage}"
+        )
+        console.print(
+            "Etapes : " + " · ".join(f"{stage}={status}" for stage, status in stats.stages.items())
         )
         console.print(f"Index : {stats.path}")
 
@@ -1293,6 +1337,8 @@ def register(app: typer.Typer) -> None:
                     "updated": stats.updated,
                     "skipped": stats.skipped,
                     "chunks": stats.chunks_total,
+                    "coverage": round(stats.coverage, 4),
+                    "semantic_skipped": stats.semantic_skipped,
                 }
             ),
         )
@@ -1327,6 +1373,7 @@ def register(app: typer.Typer) -> None:
             console.print("Lance d'abord : [cyan]trove index <dossier>[/cyan]")
             raise typer.Exit(1)
 
+        semantic_error = ""
         try:
             hits = index_mod.search(
                 question,
@@ -1334,16 +1381,18 @@ def register(app: typer.Typer) -> None:
                 host=str(cfg["ai"]["host"]),
                 top_k=top,
             )
-        except organize_mod.EmbeddingError as exc:
-            console.print(f"[red]Recherche impossible[/red] : {exc}")
-            console.print(
-                "Verifie qu'Ollama tourne ([cyan]ollama serve[/cyan]) et que le modele "
-                "est present ([cyan]trove models[/cyan])."
-            )
-            raise typer.Exit(1) from None
-        except index_mod.RagError as exc:
-            console.print(f"[red]Recherche impossible[/red] : {exc}")
-            raise typer.Exit(1) from None
+        except (organize_mod.EmbeddingError, index_mod.RagError) as exc:
+            semantic_error = str(exc)
+            try:
+                hits = index_mod.lexical_search(question, top_k=top)
+            except index_mod.RagError as fallback:
+                console.print(f"[red]Recherche impossible[/red] : {semantic_error}")
+                console.print(f"[red]Repli lexical impossible[/red] : {fallback}")
+                console.print(
+                    "Lance : [cyan]trove index <dossier>[/cyan] pour construire l'index lexical."
+                )
+                raise typer.Exit(1) from None
+            console.print("[yellow]Recherche lexicale[/yellow] : embeddings indisponibles.")
 
         chat_model = model or str(cfg["ai"]["chat_model"])
         try:
@@ -1388,3 +1437,5 @@ def register(app: typer.Typer) -> None:
                 console.print(f"[red]Ecriture impossible[/red] : {exc}")
                 raise typer.Exit(1) from None
             console.print(f"\n[green]Reponse JSON[/green] : {json_out}")
+
+    catalog_cli.register(app)

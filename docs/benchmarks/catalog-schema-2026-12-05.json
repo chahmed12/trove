@@ -1,0 +1,102 @@
+{
+  "churn": 0.01,
+  "entries": 100000,
+  "full-copy": {
+    "build_after_revert_s": 0.252924799991888,
+    "checks": {
+      "after_incremental_count": 100000,
+      "after_revert_build_count": 100000,
+      "initial_count": 100000,
+      "revert_count": 100000,
+      "revert_id": 101,
+      "revert_ids": [
+        101,
+        102
+      ],
+      "second_revert_count": 100000,
+      "second_revert_id": 102,
+      "snapshots": 100,
+      "target_snapshot": 50
+    },
+    "db_size_bytes": 1400033280,
+    "db_size_gb": 1.3038825988769531,
+    "diff_p95_s": 0.1489517000009073,
+    "incremental_commit_max_s": 0.3279923000081908,
+    "incremental_commit_p95_s": 0.2979795999999624,
+    "incremental_commits": 99,
+    "initial_commit_s": 0.5153522999898996,
+    "peak_tracemalloc_mb": 55.163557052612305,
+    "query_p95_s": 0.013550199990277179,
+    "revert_s": 0.18845709999732208,
+    "rss_mb": 400.41796875,
+    "schema": "full-copy",
+    "second_revert_s": 0.18432230000325944,
+    "threshold_checks": {
+      "db_size": true,
+      "diff": true,
+      "incremental_commit": true,
+      "initial_commit": true,
+      "peak_rss": true,
+      "query": true,
+      "revert": true
+    }
+  },
+  "generated_at": "2026-12-05T16:17:15+00:00",
+  "recommendation": "versioned",
+  "relative_checks": {
+    "db_size": true,
+    "incremental_commit": true,
+    "query": true
+  },
+  "snapshots": 100,
+  "thresholds": {
+    "db_size_gb": 2.0,
+    "diff_p95_s": 0.25,
+    "incremental_commit_p95_s": 0.75,
+    "initial_commit_s": 5.0,
+    "peak_rss_mb": 512.0,
+    "query_p95_s": 0.1,
+    "revert_s": 2.0
+  },
+  "versioned": {
+    "build_after_revert_s": 0.09865099999296945,
+    "checks": {
+      "after_incremental_count": 100000,
+      "after_revert_build_count": 100000,
+      "initial_count": 100000,
+      "revert_count": 100000,
+      "revert_id": 101,
+      "revert_ids": [
+        101,
+        102
+      ],
+      "second_revert_count": 100000,
+      "second_revert_id": 102,
+      "snapshots": 100,
+      "target_snapshot": 50
+    },
+    "db_size_bytes": 37425152,
+    "db_size_gb": 0.034854888916015625,
+    "diff_p95_s": 0.011554600001545623,
+    "incremental_commit_max_s": 0.10340730000461917,
+    "incremental_commit_p95_s": 0.0911673999944469,
+    "incremental_commits": 99,
+    "initial_commit_s": 0.7665283999958774,
+    "peak_tracemalloc_mb": 105.27871036529541,
+    "query_p95_s": 0.014820399999734946,
+    "revert_s": 1.0676098999974784,
+    "rss_mb": 363.41796875,
+    "schema": "versioned",
+    "second_revert_s": 1.1541346000012709,
+    "threshold_checks": {
+      "db_size": true,
+      "diff": true,
+      "incremental_commit": true,
+      "initial_commit": true,
+      "peak_rss": true,
+      "query": true,
+      "revert": true
+    }
+  },
+  "workdir": null
+}

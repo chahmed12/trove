@@ -724,6 +724,8 @@ def test_index_builds_and_jsons(
     payload = json.loads(stats.read_text(encoding="utf-8"))
     assert payload["added"] == 2
     assert payload["chunks_total"] == 2
+    assert payload["stages"]["catalog"] == "ok"
+    assert payload["stages"]["lexical"] == "ok"
     assert capture_audit[-1]["action"] == "index"
 
 
@@ -748,7 +750,9 @@ def test_index_invalid_max_files(tmp_path, isolated_config, isolated_data):
     assert "max-files" in result.stdout
 
 
-def test_index_embedding_unavailable(tmp_path, monkeypatch, isolated_config, isolated_data):
+def test_index_embedding_unavailable_keeps_lexical_index(
+    tmp_path, monkeypatch, isolated_config, isolated_data
+):
     _write_index_docs(tmp_path)
 
     def boom(texts, model, host, timeout):
@@ -756,8 +760,11 @@ def test_index_embedding_unavailable(tmp_path, monkeypatch, isolated_config, iso
 
     monkeypatch.setattr(cli_commands.index_mod.organize, "ollama_embed", boom)
     result = runner.invoke(app, ["index", str(tmp_path)])
-    assert result.exit_code == 1
-    assert "ollama serve" in result.stdout
+    assert result.exit_code == 0, result.stdout
+    assert "Etape semantique incomplete" in result.stdout
+    assert "couverture 0%" in result.stdout
+    hits = cli_commands.index_mod.lexical_search("mitose")
+    assert hits[0].path.endswith("bio.txt")
 
 
 def test_ask_answers_with_sources(tmp_path, monkeypatch, isolated_config, isolated_data):
@@ -772,6 +779,21 @@ def test_ask_answers_with_sources(tmp_path, monkeypatch, isolated_config, isolat
     assert "Reponse" in result.stdout
     assert "La mitose divise la cellule" in result.stdout
     assert "Sources" in result.stdout
+    assert "bio.txt" in result.stdout
+
+
+def test_ask_falls_back_to_lexical_index(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+
+    def boom(texts, model, host, timeout):
+        raise cli_commands.organize_mod.EmbeddingError("down")
+
+    monkeypatch.setattr(cli_commands.index_mod.organize, "ollama_embed", boom)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+    _patch_ask_chat(monkeypatch)
+    result = runner.invoke(app, ["ask", "mitose"])
+    assert result.exit_code == 0, result.stdout
+    assert "Recherche lexicale" in result.stdout
     assert "bio.txt" in result.stdout
 
 

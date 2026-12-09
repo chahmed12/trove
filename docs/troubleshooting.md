@@ -5,8 +5,8 @@ tools, model settings, index state and recent actions.
 
 ## Ollama is unavailable
 
-Symptoms: `revise`, `index` or `ask` fail with a message mentioning
-`ollama serve` or an unreachable host.
+Symptoms: `revise` or `ask` fail with a message mentioning `ollama serve` or an
+unreachable host.
 
 1. Start Ollama and keep it running.
 2. Check the host in `config.toml` (`ai.host`, default
@@ -14,10 +14,12 @@ Symptoms: `revise`, `index` or `ask` fail with a message mentioning
 3. Run `trove models` to see which recommended models are installed.
 4. Pull a missing model with the printed `ollama pull ...` command.
 
-`organize` is different: if Ollama is unreachable it falls back to local lexical
-similarity, so it still produces a reviewable plan.
+`index` does not fail when Ollama is unavailable: it builds the lexical FTS5
+index and reports partial semantic coverage. `ask` then falls back to lexical
+retrieval, but still needs the chat model to write the final answer.
+`organize` likewise falls back to local lexical similarity.
 
-## The model changed and `ask` refuses
+## The embedding model changed
 
 The retrieval index embeds documents with a specific model. If `ai.embed_model`
 changes, the stored vectors are no longer compatible. Rebuild:
@@ -27,7 +29,8 @@ trove index <path> --rebuild
 ```
 
 You can temporarily query with the index's original model via
-`trove ask "..." --embed-model <model>`.
+`trove ask "..." --embed-model <model>`. If no compatible semantic model is
+available, `ask` uses the lexical index instead.
 
 `--model` on `trove ask` selects the chat model, not the embedding model.
 
