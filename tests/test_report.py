@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typer.testing import CliRunner
 
+from trove import __version__
 from trove.cli import app
 from trove.cli import commands as cli_commands
 from trove.core.index import IndexInfo
@@ -156,7 +157,7 @@ def test_status_with_index_and_history(monkeypatch, make_report, isolated_config
     cli_commands.state.record("archive", "/x/a.txt", "archive", 12)
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 0, result.stdout
-    assert "v1.0.0" in result.stdout
+    assert f"v{__version__}" in result.stdout
     assert "test-embed" in result.stdout
     assert "Documents" in result.stdout
     assert "embed" in result.stdout
