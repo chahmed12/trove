@@ -157,6 +157,8 @@ class IndexStats:
     embedded_chunks: int = 0
     semantic_skipped: bool = False
     semantic_skipped_chunks: int = 0
+    resumed_documents: int = 0
+    resumed_chunks: int = 0
     cache_evicted: int = 0
     cache_expired: int = 0
     optimized: bool = False
@@ -181,6 +183,8 @@ class IndexStats:
             "embedded_chunks": self.embedded_chunks,
             "semantic_skipped": self.semantic_skipped,
             "semantic_skipped_chunks": self.semantic_skipped_chunks,
+            "resumed_documents": self.resumed_documents,
+            "resumed_chunks": self.resumed_chunks,
             "cache_evicted": self.cache_evicted,
             "cache_expired": self.cache_expired,
             "optimized": self.optimized,
@@ -201,6 +205,12 @@ class IndexInfo:
     model: str = ""
     built_at: str = ""
     stages: dict[str, str] = field(default_factory=dict)
+    index_version: str = ""
+    vector_format: str = ""
+    cache_rows: int = 0
+    db_size: int = 0
+    journal_mode: str = ""
+    optimized_at: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -213,6 +223,12 @@ class IndexInfo:
             "model": self.model,
             "built_at": self.built_at,
             "stages": dict(self.stages),
+            "index_version": self.index_version,
+            "vector_format": self.vector_format,
+            "cache_rows": self.cache_rows,
+            "db_size": self.db_size,
+            "journal_mode": self.journal_mode,
+            "optimized_at": self.optimized_at,
         }
 
 
@@ -585,7 +601,7 @@ def _evict_embedding_cache(
     return total - max_rows, expired
 
 
-def _optimize_index(conn: sqlite3.Connection) -> None:
+def _optimize_index(conn: sqlite3.Connection) -> str:
     """Compact the FTS5 index and refresh SQLite statistics."""
     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
     conn.execute("ANALYZE")
@@ -593,6 +609,10 @@ def _optimize_index(conn: sqlite3.Connection) -> None:
     conn.commit()
     with contextlib.suppress(sqlite3.DatabaseError):  # busy or non-WAL database
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _set_meta(conn, "optimized_at", now)
+    conn.commit()
+    return now
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -895,6 +915,9 @@ def build_index(
                 )
         removed = len(removed_paths)
 
+        resumed_documents = sum(1 for item in pending if not item.write_lexical)
+        resumed_chunks = sum(len(item.chunks) for item in pending if not item.write_lexical)
+
         cache_updates: dict[str, list[float]] = {}
         for item in pending:
             item.chunk_hashes = [_hash_text(chunk) for chunk in item.chunks]
@@ -1133,6 +1156,8 @@ def build_index(
         embedded_chunks=embedded_chunks,
         semantic_skipped=semantic_skipped,
         semantic_skipped_chunks=max(0, chunks_total - embedded_chunks),
+        resumed_documents=resumed_documents,
+        resumed_chunks=resumed_chunks,
         cache_evicted=cache_evicted,
         cache_expired=cache_expired,
         optimized=optimized,
@@ -1154,6 +1179,11 @@ def index_info(db_path: Path | None = None) -> IndexInfo:
         embedded_chunks = int(
             conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
         )
+        cache_rows = int(conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0])
+        db_size = int(conn.execute("PRAGMA page_count").fetchone()[0]) * int(
+            conn.execute("PRAGMA page_size").fetchone()[0]
+        )
+        journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
         stages = _read_stages(conn)
     finally:
         conn.close()
@@ -1167,6 +1197,12 @@ def index_info(db_path: Path | None = None) -> IndexInfo:
         model=meta.get("embed_model", ""),
         built_at=meta.get("built_at", ""),
         stages=stages,
+        index_version=meta.get("index_version", ""),
+        vector_format=meta.get("vector_format", ""),
+        cache_rows=cache_rows,
+        db_size=db_size,
+        journal_mode=journal_mode,
+        optimized_at=meta.get("optimized_at", ""),
     )
 
 

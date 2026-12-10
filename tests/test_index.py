@@ -110,6 +110,12 @@ def test_build_and_search_round_trip(tmp_path):
     assert info.documents == 2
     assert info.chunks == 2
     assert info.model == "test-embed"
+    assert info.index_version == index_module.INDEX_VERSION
+    assert info.vector_format == index_module.VECTOR_FORMAT
+    assert info.cache_rows == 2
+    assert info.db_size > 0
+    assert info.journal_mode
+    assert info.to_dict()["cache_rows"] == 2
 
     hits = index_module.search("Parle-moi de la mitose.", "test-embed", db_path=db, embedder=_embed)
     assert len(hits) == 2
@@ -485,6 +491,35 @@ def test_build_optimize_compacts_index(tmp_path):
     assert stats.to_dict()["optimized"] is True
     hits = index_module.lexical_search("mitose", db_path=db)
     assert hits[0].path.endswith("bio.txt")
+    info = index_module.index_info(db)
+    assert info.optimized_at
+    assert info.to_dict()["optimized_at"] == info.optimized_at
+
+
+def test_build_resumes_interrupted_semantic_stage(tmp_path, monkeypatch):
+    db = tmp_path / "index.sqlite3"
+    calls = {"n": 0}
+
+    def flaky(texts, model, host, timeout):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise index_module.organize.EmbeddingError("down")
+        return [_vector(text) for text in texts]
+
+    monkeypatch.setattr(index_module.organize, "ollama_embed", flaky)
+    first = index_module.build_index(_documents(), model="test-embed", db_path=db, batch_size=1)
+    assert first.semantic_skipped is True
+    assert first.embedded_chunks == 1
+    assert index_module.index_info(db).coverage == pytest.approx(0.5)
+
+    monkeypatch.setattr(index_module.organize, "ollama_embed", _embed)
+    second = index_module.build_index(_documents(), model="test-embed", db_path=db, batch_size=1)
+    assert second.resumed_documents == 1
+    assert second.resumed_chunks == 1
+    assert second.semantic_skipped is False
+    info = index_module.index_info(db)
+    assert info.coverage == pytest.approx(1.0)
+    assert info.cache_rows == 2
 
 
 def test_v3_index_migrates_json_vectors_to_blob(tmp_path):

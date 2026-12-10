@@ -803,6 +803,22 @@ def test_index_optimize_reports_maintenance(tmp_path, monkeypatch, isolated_conf
     assert payload["optimized"] is True
 
 
+def test_index_resumes_missing_embeddings(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    first = runner.invoke(app, ["index", str(tmp_path), "--no-semantic"])
+    assert first.exit_code == 0, first.stdout
+
+    _patch_index_embed(monkeypatch)
+    stats = tmp_path / "stats.json"
+    second = runner.invoke(app, ["index", str(tmp_path), "--json", str(stats)])
+    assert second.exit_code == 0, second.stdout
+    assert "Reprise : 2 document(s), 2 bloc(s)" in second.stdout
+    payload = json.loads(stats.read_text(encoding="utf-8"))
+    assert payload["resumed_documents"] == 2
+    assert payload["resumed_chunks"] == 2
+    assert payload["coverage"] == 1.0
+
+
 def test_index_embedding_unavailable_keeps_lexical_index(
     tmp_path, monkeypatch, isolated_config, isolated_data
 ):

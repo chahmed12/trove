@@ -357,9 +357,14 @@ def register(app: typer.Typer) -> None:
             index_table.add_row("Blocs", str(info.chunks))
             index_table.add_row("Vectorises", str(info.embedded_chunks))
             index_table.add_row("Couverture", f"{info.coverage:.0%}")
+            index_table.add_row("Cache embeddings", str(info.cache_rows))
+            index_table.add_row("Taille base", report_mod.human_size(info.db_size))
+            index_table.add_row("Journal SQLite", info.journal_mode or "inconnu")
             index_table.add_row("Etapes", ", ".join(f"{k}={v}" for k, v in info.stages.items()))
             index_table.add_row("Modele", info.model or "inconnu")
             index_table.add_row("Construit", info.built_at or "inconnu")
+            if info.optimized_at:
+                index_table.add_row("Optimise", info.optimized_at)
         else:
             index_table.add_row("Etat", "aucun index - lance trove index <dossier>")
         console.print(index_table)
@@ -1335,6 +1340,11 @@ def register(app: typer.Typer) -> None:
 
         for warning in stats.warnings:
             console.print(f"[yellow]{warning}[/yellow]")
+        if stats.resumed_documents:
+            console.print(
+                f"[cyan]Reprise[/cyan] : {stats.resumed_documents} document(s), "
+                f"{stats.resumed_chunks} bloc(s) a completer."
+            )
         coverage = f"{stats.coverage:.0%}"
         reuse = (
             f" · {stats.reused_chunks} reutilise(s) · {stats.chunks_embedded} calcule(s)"
@@ -1387,6 +1397,8 @@ def register(app: typer.Typer) -> None:
                     "computed": stats.chunks_embedded,
                     "cache_evicted": stats.cache_evicted,
                     "cache_expired": stats.cache_expired,
+                    "resumed_documents": stats.resumed_documents,
+                    "resumed_chunks": stats.resumed_chunks,
                     "optimized": stats.optimized,
                     "coverage": round(stats.coverage, 4),
                     "semantic_skipped": stats.semantic_skipped,

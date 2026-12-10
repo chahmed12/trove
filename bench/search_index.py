@@ -123,14 +123,25 @@ def _prepare_index(db_path: Path, count: int, dimensions: int) -> None:
         conn.close()
 
 
-def _timed(call, repeat: int) -> list[float]:
-    call()
-    durations = []
-    for _ in range(repeat):
-        started = time.perf_counter()
+def _timed_many(calls, repeat: int) -> dict[str, list[float]]:
+    """Warm every path, then interleave repeats so caches stay comparable."""
+    for _name, call in calls:
         call()
-        durations.append(time.perf_counter() - started)
+    durations: dict[str, list[float]] = {name: [] for name, _call in calls}
+    for _ in range(repeat):
+        for name, call in calls:
+            started = time.perf_counter()
+            call()
+            durations[name].append(time.perf_counter() - started)
     return durations
+
+
+def _summary(values: list[float]) -> dict[str, float]:
+    return {
+        "p50": round(statistics.median(values), 4),
+        "p95": round(_percentile(values, 0.95), 4),
+        "max": round(max(values), 4),
+    }
 
 
 def run(
@@ -153,28 +164,33 @@ def run(
             else contextlib.nullcontext()
         )
         with context:
-            semantic = _timed(
-                lambda: index_module.search(
-                    "token37",
-                    "bench-embed",
-                    db_path=db_path,
-                    top_k=5,
-                    embedder=embedder,
-                ),
-                repeat,
-            )
-            lexical = _timed(
-                lambda: index_module.lexical_search("token37", db_path=db_path, top_k=5),
-                repeat,
-            )
-            hybrid = _timed(
-                lambda: index_module.search_index(
-                    "token37",
-                    "bench-embed",
-                    db_path=db_path,
-                    top_k=5,
-                    embedder=embedder,
-                ),
+            timings = _timed_many(
+                [
+                    (
+                        "semantic",
+                        lambda: index_module.search(
+                            "token37",
+                            "bench-embed",
+                            db_path=db_path,
+                            top_k=5,
+                            embedder=embedder,
+                        ),
+                    ),
+                    (
+                        "lexical",
+                        lambda: index_module.lexical_search("token37", db_path=db_path, top_k=5),
+                    ),
+                    (
+                        "hybrid",
+                        lambda: index_module.search_index(
+                            "token37",
+                            "bench-embed",
+                            db_path=db_path,
+                            top_k=5,
+                            embedder=embedder,
+                        ),
+                    ),
+                ],
                 repeat,
             )
         db_size = db_path.stat().st_size
@@ -186,21 +202,9 @@ def run(
         "prepare_s": round(prepare_s, 3),
         "db_size_mb": round(db_size / (1024 * 1024), 2),
         "numpy": not force_no_numpy and importlib.util.find_spec("numpy") is not None,
-        "semantic_s": {
-            "p50": round(statistics.median(semantic), 4),
-            "p95": round(_percentile(semantic, 0.95), 4),
-            "max": round(max(semantic), 4),
-        },
-        "lexical_s": {
-            "p50": round(statistics.median(lexical), 4),
-            "p95": round(_percentile(lexical, 0.95), 4),
-            "max": round(max(lexical), 4),
-        },
-        "hybrid_s": {
-            "p50": round(statistics.median(hybrid), 4),
-            "p95": round(_percentile(hybrid, 0.95), 4),
-            "max": round(max(hybrid), 4),
-        },
+        "semantic_s": _summary(timings["semantic"]),
+        "lexical_s": _summary(timings["lexical"]),
+        "hybrid_s": _summary(timings["hybrid"]),
     }
 
 

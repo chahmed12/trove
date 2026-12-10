@@ -28,7 +28,9 @@ languages, and missing recommended Tesseract languages.
 ### `trove status`
 
 One-screen dashboard: config path and values, local retrieval index, detected
-tools, and the five most recent audit entries. Read-only apart from opening the
+tools, and the five most recent audit entries. For the index it also reports the
+stored index/vector format versions, embedding-cache rows, database size, SQLite
+journal mode, and when `--optimize` last ran. Read-only apart from opening the
 audit database if it does not exist yet.
 
 ## Inventory
@@ -281,4 +283,7 @@ with an error instead of inventing an answer.
 | `--lang STR` | `auto`, `fr`, `ar` or `en` (default `auto`). |
 | `--json PATH` | Write the answer, sources and index metadata as JSON. |
 
-Run `trove index` again after adding or changing documents.
+Run `trove index` again after adding or changing documents. If a previous run
+stopped mid-way through the semantic stage, the next run reports
+`Reprise : N document(s), M bloc(s)` and completes only the missing embeddings,
+reusing everything already computed.

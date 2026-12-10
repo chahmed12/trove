@@ -147,6 +147,10 @@ def test_status_with_index_and_history(monkeypatch, make_report, isolated_config
             chunks=7,
             model="embed",
             built_at="2026-01-01",
+            cache_rows=3,
+            db_size=2048,
+            journal_mode="wal",
+            optimized_at="2026-01-02",
         ),
     )
     cli_commands.state.record("archive", "/x/a.txt", "archive", 12)
@@ -156,6 +160,10 @@ def test_status_with_index_and_history(monkeypatch, make_report, isolated_config
     assert "test-embed" in result.stdout
     assert "Documents" in result.stdout
     assert "embed" in result.stdout
+    assert "Journal SQLite" in result.stdout
+    assert "wal" in result.stdout
+    assert "2.0 Ko" in result.stdout
+    assert "Optimise" in result.stdout
     assert "installe" in result.stdout
     assert "archive" in result.stdout
 

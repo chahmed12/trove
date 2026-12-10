@@ -40,6 +40,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   and checkpoints the WAL.
 - The index now runs in SQLite WAL mode with `synchronous=NORMAL` for faster
   concurrent reads and cheaper commits. A non-WAL filesystem falls back safely.
+- Re-running `trove index` after an interrupted semantic stage now reports
+  `Reprise : ...` and completes only the missing embeddings.
+- `trove status` reports index/vector format versions, embedding-cache rows,
+  database size, SQLite journal mode and the last optimization time.
 
 ## [1.0.0] - 2026-12-05
 

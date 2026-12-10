@@ -111,6 +111,13 @@ Environment:
 - Index size grows linearly (about 2.3 KB per 384-dimension chunk including FTS
   text), which is expected for exact search.
 
+Timings are medians over interleaved repeats: the harness warms every path, then
+rotates semantic, lexical and hybrid so the caches stay comparable. Absolute
+values depend on CPU state and background load; repeated runs on the same
+machine varied by up to about 2x for the pure-Python path. Treat the table as a
+reference sample, not a CI threshold. WAL was enabled after this sample; spot
+checks on the same machine showed no regression on the read paths.
+
 ### Decision
 
 NumPy stays an optional `search` extra. The pure-Python path remains the

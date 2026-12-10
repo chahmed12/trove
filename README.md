@@ -117,6 +117,9 @@ tested with mocked probes across Windows, macOS and Linux.
 | M5 | `revise` — flashcards & quizzes via local LLM |
 | **M6** | `index` · `ask` — local RAG with citations |
 | **M7** | `status` · `report` (HTML) · docs · v1.0 |
+| **M8** | versioned `catalog` · content-addressed index reuse |
+| **M9** | `search` — hybrid lexical/semantic retrieval without chat |
+| **M10** | float32 vectors · bounded LRU cache · index maintenance · scale benchmarks |
 
 ## Philosophy
 

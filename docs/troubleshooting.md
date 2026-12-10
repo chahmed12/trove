@@ -46,6 +46,14 @@ Removal is intentionally disabled when `--max-files` truncates the scan or when
 visited. Run `trove index <root> --rebuild` to re-lexicalize the current view;
 cached vectors for the same model are reused.
 
+## An index run was interrupted
+
+The lexical stage is written and committed in one transaction, and embedding
+vectors are cached as soon as each batch completes. If Ollama stops, the run
+reports partial semantic coverage and the next `trove index` prints
+`Reprise : ...` and only embeds the missing chunks. Run the same command again;
+`--rebuild` is not required.
+
 ## Slow search on a large index
 
 Exact semantic search ranks every stored vector. At tens of thousands of chunks
