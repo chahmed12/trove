@@ -766,6 +766,26 @@ def test_index_invalid_max_files(tmp_path, isolated_config, isolated_data):
     assert "max-files" in result.stdout
 
 
+def test_index_invalid_cache_max_rows(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["index", str(tmp_path), "--cache-max-rows", "-1"])
+    assert result.exit_code == 1
+    assert "cache-max-rows" in result.stdout
+
+
+def test_index_reports_cache_evictions(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    stats = tmp_path / "stats.json"
+    result = runner.invoke(
+        app,
+        ["index", str(tmp_path), "--cache-max-rows", "1", "--json", str(stats)],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "1 cache(s) evince(s)" in result.stdout
+    payload = json.loads(stats.read_text(encoding="utf-8"))
+    assert payload["cache_evicted"] == 1
+
+
 def test_index_embedding_unavailable_keeps_lexical_index(
     tmp_path, monkeypatch, isolated_config, isolated_data
 ):
@@ -830,6 +850,62 @@ def test_ask_writes_json(tmp_path, monkeypatch, isolated_config, isolated_data):
     assert payload["top"] == 1
     assert payload["lang"] == "auto"
     assert payload["sources"][0]["path"].endswith("bio.txt")
+
+
+def test_search_writes_json(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+
+    out = tmp_path / "search.json"
+    result = runner.invoke(
+        app, ["search", "mitose", "--mode", "lexical", "--top", "1", "--json", str(out)]
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "Resultats (lexical)" in result.stdout
+    assert "mitose" in result.stdout.lower()
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["mode"] == "lexical"
+    assert payload["count"] == 1
+    assert payload["results"][0]["path"].endswith("bio.txt")
+    assert payload["index"]["exists"] is True
+
+
+def test_search_falls_back_and_validates_options(
+    tmp_path, monkeypatch, isolated_config, isolated_data
+):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    assert runner.invoke(app, ["index", str(tmp_path)]).exit_code == 0
+
+    def boom(texts, model, host, timeout):
+        raise cli_commands.organize_mod.EmbeddingError("down")
+
+    monkeypatch.setattr(cli_commands.index_mod.organize, "ollama_embed", boom)
+    out = tmp_path / "fallback.json"
+    fallback = runner.invoke(app, ["search", "mitose", "--json", str(out)])
+    assert fallback.exit_code == 0, fallback.stdout
+    assert "Recherche lexicale" in fallback.stdout
+    assert "mitose" in fallback.stdout.lower()
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["mode"] == "lexical"
+    assert "Semantique indisponible" in payload["warning"]
+
+    semantic = runner.invoke(app, ["search", "mitose", "--mode", "semantic"])
+    assert semantic.exit_code == 1
+    assert "Recherche impossible" in semantic.stdout
+
+    for args in (["--mode", "bogus"], ["--top", "0"]):
+        result = runner.invoke(app, ["search", "mitose", *args])
+        assert result.exit_code == 1, (args, result.stdout)
+
+    assert runner.invoke(app, ["search", "  "]).exit_code == 1
+
+
+def test_search_without_index(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["search", "mitose"])
+    assert result.exit_code == 1
+    assert "Index introuvable" in result.stdout
 
 
 def test_ask_without_index(tmp_path, isolated_config, isolated_data):

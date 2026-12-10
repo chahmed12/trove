@@ -15,12 +15,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
   and rebuilds reuse vectors instead of recomputing them.
 - Index rows now retain catalog `content_id`/`content_hash` links, and v2 indexes
   migrate in place while preserving existing embeddings.
+- `trove search` retrieves passages without the chat model, with `hybrid`
+  reciprocal-rank fusion plus `lexical` and `semantic` modes.
+- Embeddings are stored as compact little-endian float32 BLOBs; v2/v3 indexes
+  migrate in place without re-embedding.
+- Optional NumPy acceleration for exact cosine ranking (`uv sync --extra search`);
+  the pure-Python path remains the default and produces the same ordering.
+- `bench/search_index.py` measures lexical, semantic and hybrid retrieval at
+  10k/100k chunks, with a `--no-numpy` switch for the fallback comparison.
 
 ### Changed
 - `trove index` removes documents that disappeared from fully scanned roots, while
   preserving entries outside the scanned roots or when the scan is truncated.
 - `trove index` reports reused/computed chunks and removed documents in text and
   JSON output.
+- `trove ask` now uses hybrid retrieval and refuses to answer when no passage is
+  found.
+- The embedding cache is bounded per model and evicts least recently used rows;
+  `trove index` reports evictions in text and JSON output, and `--cache-max-rows`
+  controls the limit.
 
 ## [1.0.0] - 2026-12-05
 

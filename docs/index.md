@@ -11,6 +11,8 @@ removes anything without an explicit, reviewable action.
 - Optional but recommended: [Ollama](https://ollama.com/) for local embeddings
   and chat, and Tesseract for OCR.
 - Optional OCR PDF rendering: `uv sync --extra ocr` (PyMuPDF).
+- Optional fast vector ranking: `uv sync --extra search` (NumPy); exact search
+  falls back to pure Python with identical ordering when NumPy is absent.
 
 Nothing is mandatory for the safe, deterministic commands: `scan`, `classify`,
 `clean`, `dedupe`, `archive` and `restore` work without AI or OCR.
@@ -36,7 +38,7 @@ when `setup` is called without `--no-write`.
 | Cleanup | `clean`, `dedupe`, `history` |
 | Reversible moves | `archive`, `archives`, `restore`, `undo` |
 | OCR | `ocr` |
-| Local AI | `organize`, `revise`, `index`, `ask` |
+| Local AI | `organize`, `revise`, `index`, `search`, `ask` |
 
 See [commands.md](commands.md) for options and examples.
 
@@ -62,6 +64,7 @@ cloud fallback.
   back to local lexical vectors.
 - `revise` generates flashcards and quizzes from text documents.
 - `index` embeds documents into a SQLite index in the trove data directory.
+- `search` retrieves passages with hybrid lexical/semantic ranking, without chat.
 - `ask` retrieves passages from that index and answers with numbered citations.
 
 See [configuration.md](configuration.md) for models and [troubleshooting.md](troubleshooting.md)

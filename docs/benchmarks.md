@@ -72,3 +72,65 @@ uv run python bench/catalog_schema.py --entries 100000 --snapshots 100 \
 ```
 
 Raw results are stored in `docs/benchmarks/catalog-schema-2026-12-05.json`.
+
+## Phase D: exact retrieval at scale
+
+Date: 2026-12-10
+
+`bench/search_index.py` builds a real `trove` SQLite index with synthetic chunks
+(384 dimensions, `float32` BLOBs) and times the production query paths:
+`search` (semantic), `lexical_search` and `search_index` (hybrid). The harness
+uses a stub embedder, so it measures ranking and SQLite cost rather than Ollama
+latency. It reads the same index with and without the optional NumPy extra.
+
+Environment:
+
+- Windows 10.0.26300
+- Python 3.11.5
+- SQLite 3.42.0
+- AMD64, Intel Core i7-1165G7, 16 GB RAM
+- 5 repeats (10k), 3 repeats (100k), top-k = 5
+
+### Results
+
+| Chunks | Ranking | Semantic p50 | Semantic p95 | Lexical p50 | Hybrid p50 | Hybrid p95 | DB size |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 10,000 | NumPy | 0.129 s | 0.171 s | 0.0017 s | 0.139 s | 0.178 s | 23.0 MB |
+| 10,000 | Python | 1.068 s | 1.178 s | 0.0031 s | 1.093 s | 1.152 s | 23.0 MB |
+| 100,000 | NumPy | 1.240 s | 1.273 s | 0.0021 s | 1.258 s | 1.271 s | 230.9 MB |
+| 100,000 | Python | 10.462 s | 10.855 s | 0.0013 s | 10.331 s | 10.336 s | 230.9 MB |
+
+### Reading the numbers
+
+- Exact semantic search stays interactive at 10k chunks with or without NumPy,
+  and NumPy keeps 100k chunks near one second instead of roughly ten.
+- Lexical search is effectively constant-time thanks to FTS5 and stays in the
+  low milliseconds even at 100k chunks.
+- Hybrid adds the semantic cost on top of the lexical pass, so it follows the
+  same shape.
+- Index size grows linearly (about 2.3 KB per 384-dimension chunk including FTS
+  text), which is expected for exact search.
+
+### Decision
+
+NumPy stays an optional `search` extra. The pure-Python path remains the
+default so the core install does not grow, and the measured gap justifies
+documenting `uv sync --extra search` for large local indexes. Exact search is
+still accepted at the current `DEFAULT_MAX_FILES` ceiling; an ANN index remains
+a future option rather than a Phase D requirement.
+
+### Reproduce
+
+```text
+uv run python bench/search_index.py --count 10000 --repeat 5 \
+  --out docs/benchmarks/search-10k-python-2026-12-10.json
+uv run --extra search python bench/search_index.py --count 10000 --repeat 5 \
+  --out docs/benchmarks/search-10k-numpy-2026-12-10.json
+uv run python bench/search_index.py --count 100000 --repeat 3 \
+  --out docs/benchmarks/search-100k-python-2026-12-10.json
+uv run --extra search python bench/search_index.py --count 100000 --repeat 3 \
+  --out docs/benchmarks/search-100k-numpy-2026-12-10.json
+```
+
+The 10k Python result above was produced with `--no-numpy` to force the
+fallback in an environment that also had NumPy installed.

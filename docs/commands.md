@@ -224,11 +224,12 @@ catalog snapshot, lexical FTS5 index and semantic embeddings. Unchanged
 documents are skipped; changed documents are re-lexicalized and re-embedded.
 Embeddings are cached by model and chunk content, so renames/moves under the
 scanned roots and later `--rebuild` runs reuse vectors instead of recomputing
-them. Documents that disappeared from a fully scanned root are removed from the
-index; pruning is disabled when `--max-files` truncates the scan or
-`--no-recursive` is used. A changed embedding model still rebuilds embeddings.
-If Ollama is unavailable or `--no-semantic` is used, the lexical index is still
-built and `ask` falls back to it.
+them. Vectors are stored as compact little-endian float32 BLOBs; v2/v3 indexes
+migrate in place without re-embedding. Documents that disappeared from a fully
+scanned root are removed from the index; pruning is disabled when `--max-files`
+truncates the scan or `--no-recursive` is used. A changed embedding model still
+rebuilds embeddings. If Ollama is unavailable or `--no-semantic` is used, the
+lexical index is still built and `ask` falls back to it.
 
 | Option | Meaning |
 | --- | --- |
@@ -238,14 +239,31 @@ built and `ask` falls back to it.
 | `--rebuild` | Rebuild the whole index; cached embeddings are still reused. |
 | `--semantic/--no-semantic` | Compute local embeddings (default: on). |
 | `--budget SECONDS` | Stop the semantic stage after this many seconds (`0` = no limit). |
-| `--json PATH` | Write statistics, coverage, removals, embedding reuse and stages as JSON. |
+| `--cache-max-rows INT` | Keep at most this many embedding-cache rows per model (`0` = unlimited, default `50000`); least recently used rows are evicted. |
+| `--json PATH` | Write statistics, coverage, removals, embedding reuse, cache evictions and stages as JSON. |
+
+### `trove search QUERY`
+
+Retrieves indexed passages without calling the chat model. `hybrid` (default)
+combines FTS5 lexical and semantic results with reciprocal-rank fusion; if one
+retriever is unavailable it reports the actual mode and continues with the other.
+`--mode lexical` never calls Ollama; `--mode semantic` requires compatible
+embeddings. An empty result is not an error.
+
+| Option | Meaning |
+| --- | --- |
+| `--top INT` | Passages to retrieve, 1–20 (default `5`). |
+| `--mode STR` | `hybrid`, `lexical` or `semantic` (default `hybrid`). |
+| `--embed-model STR` | Retrieval model; must match the index. |
+| `--json PATH` | Write query, mode, warning, count and results as JSON. |
 
 ### `trove ask QUESTION`
 
-Embeds the question locally, retrieves the closest index blocks and asks a local
-chat model to answer only from those passages with numbered `[1]` citations. If
-the semantic index or embedding model is unavailable, retrieval falls back to the
-FTS5 lexical index built by `trove index`.
+Retrieves the closest index blocks with hybrid search and asks a local chat model
+to answer only from those passages with numbered `[1]` citations. If the semantic
+index or embedding model is unavailable, retrieval falls back to the FTS5 lexical
+index built by `trove index`. If neither retriever returns a passage, `ask` exits
+with an error instead of inventing an answer.
 
 | Option | Meaning |
 | --- | --- |

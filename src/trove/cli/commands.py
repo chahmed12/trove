@@ -1230,6 +1230,11 @@ def register(app: typer.Typer) -> None:
         budget: float = typer.Option(
             0.0, "--budget", help="Secondes max pour l'etape semantique (0 = illimite)."
         ),
+        cache_max_rows: int = typer.Option(
+            index_mod.DEFAULT_CACHE_MAX_ROWS,
+            "--cache-max-rows",
+            help="Lignes max dans le cache d'embeddings (0 = illimite).",
+        ),
         json_out: Path | None = typer.Option(None, "--json", help="Ecrire les statistiques JSON."),
     ) -> None:
         """Index local text documents for retrieval with trove ask."""
@@ -1238,6 +1243,9 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(1)
         if budget < 0:
             console.print("[red]--budget doit etre >= 0.[/red]")
+            raise typer.Exit(1)
+        if cache_max_rows < 0:
+            console.print("[red]--cache-max-rows doit etre >= 0.[/red]")
             raise typer.Exit(1)
 
         cfg = load_config()
@@ -1293,6 +1301,7 @@ def register(app: typer.Typer) -> None:
                 roots=roots if prune_missing else None,
                 content_ids=content_ids,
                 content_hashes=content_hashes,
+                cache_max_rows=cache_max_rows,
             )
         except organize_mod.EmbeddingError as exc:
             console.print(f"[red]Indexation impossible[/red] : {exc}")
@@ -1318,11 +1327,12 @@ def register(app: typer.Typer) -> None:
             else ""
         )
         removed = f" · {stats.removed} retire(s)" if stats.removed else ""
+        evicted = f" · {stats.cache_evicted} cache(s) evince(s)" if stats.cache_evicted else ""
         console.print(
             f"[green]{stats.chunks_indexed} bloc(s) indexes[/green]{reuse} · "
             f"{stats.added} ajoute(s) · {stats.updated} mis a jour{removed} · "
             f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s) · "
-            f"couverture {coverage}"
+            f"couverture {coverage}{evicted}"
         )
         console.print(
             "Etapes : " + " · ".join(f"{stage}={status}" for stage, status in stats.stages.items())
@@ -1357,11 +1367,90 @@ def register(app: typer.Typer) -> None:
                     "chunks": stats.chunks_total,
                     "reused": stats.reused_chunks,
                     "computed": stats.chunks_embedded,
+                    "cache_evicted": stats.cache_evicted,
                     "coverage": round(stats.coverage, 4),
                     "semantic_skipped": stats.semantic_skipped,
                 }
             ),
         )
+
+    @app.command()
+    def search(
+        query: str = typer.Argument(..., help="Texte ou question a rechercher."),
+        top: int = typer.Option(index_mod.DEFAULT_TOP, "--top", help="Passages recuperes."),
+        mode: str = typer.Option("hybrid", "--mode", help="Mode: hybrid|lexical|semantic."),
+        embed_model: str = typer.Option(
+            "", "--embed-model", help="Modele d'embedding (doit correspondre a l'index)."
+        ),
+        json_out: Path | None = typer.Option(None, "--json", help="Ecrire les resultats JSON."),
+    ) -> None:
+        """Search indexed passages without generating an answer."""
+        if not query.strip():
+            console.print("[red]Requete vide.[/red]")
+            raise typer.Exit(1)
+        if top < 1 or top > index_mod.MAX_TOP:
+            console.print(f"[red]--top invalide[/red] : 1 a {index_mod.MAX_TOP} passages.")
+            raise typer.Exit(1)
+        mode = mode.lower()
+        if mode not in index_mod.SEARCH_MODES:
+            console.print(
+                f"[red]Mode inconnu[/red] : {mode} (choix: {', '.join(index_mod.SEARCH_MODES)})"
+            )
+            raise typer.Exit(1)
+
+        cfg = load_config()
+        info = index_mod.index_info()
+        if not info.exists:
+            console.print("[red]Index introuvable.[/red]")
+            console.print("Lance d'abord : [cyan]trove index <dossier>[/cyan]")
+            raise typer.Exit(1)
+
+        try:
+            outcome = index_mod.search_index(
+                query,
+                model=embed_model or str(cfg["ai"]["embed_model"]),
+                host=str(cfg["ai"]["host"]),
+                top_k=top,
+                mode=mode,
+            )
+        except (organize_mod.EmbeddingError, index_mod.RagError) as exc:
+            console.print(f"[red]Recherche impossible[/red] : {exc}")
+            raise typer.Exit(1) from None
+
+        if outcome.warning:
+            label = "lexicale" if outcome.mode == "lexical" else outcome.mode
+            console.print(f"[yellow]Recherche {label}[/yellow] : {outcome.warning}")
+        if not outcome.hits:
+            console.print("Aucun passage trouve.")
+        else:
+            table = Table(title=f"Resultats ({outcome.mode})")
+            table.add_column("#", justify="right")
+            table.add_column("Source")
+            table.add_column("Score", justify="right")
+            table.add_column("Extrait")
+            for position, hit in enumerate(outcome.hits, start=1):
+                score = f"{hit.score:.0%}" if outcome.mode == "semantic" else f"{hit.score:.4f}"
+                table.add_row(
+                    str(position),
+                    escape(hit.path),
+                    score,
+                    escape(hit.snippet()),
+                )
+            console.print(table)
+
+        if json_out is not None:
+            payload = outcome.to_dict()
+            payload["index"] = info.to_dict()
+            try:
+                json_out.parent.mkdir(parents=True, exist_ok=True)
+                json_out.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                console.print(f"[red]Ecriture impossible[/red] : {exc}")
+                raise typer.Exit(1) from None
+            console.print(f"\n[green]Resultats JSON[/green] : {json_out}")
 
     @app.command()
     def ask(
@@ -1393,26 +1482,27 @@ def register(app: typer.Typer) -> None:
             console.print("Lance d'abord : [cyan]trove index <dossier>[/cyan]")
             raise typer.Exit(1)
 
-        semantic_error = ""
         try:
-            hits = index_mod.search(
+            outcome = index_mod.search_index(
                 question,
                 model=embed_model or str(cfg["ai"]["embed_model"]),
                 host=str(cfg["ai"]["host"]),
                 top_k=top,
+                mode="hybrid",
             )
         except (organize_mod.EmbeddingError, index_mod.RagError) as exc:
-            semantic_error = str(exc)
-            try:
-                hits = index_mod.lexical_search(question, top_k=top)
-            except index_mod.RagError as fallback:
-                console.print(f"[red]Recherche impossible[/red] : {semantic_error}")
-                console.print(f"[red]Repli lexical impossible[/red] : {fallback}")
-                console.print(
-                    "Lance : [cyan]trove index <dossier>[/cyan] pour construire l'index lexical."
-                )
-                raise typer.Exit(1) from None
-            console.print("[yellow]Recherche lexicale[/yellow] : embeddings indisponibles.")
+            console.print(f"[red]Recherche impossible[/red] : {exc}")
+            console.print(
+                "Lance : [cyan]trove index <dossier>[/cyan] pour construire l'index lexical."
+            )
+            raise typer.Exit(1) from None
+        if outcome.warning:
+            label = "lexicale" if outcome.mode == "lexical" else outcome.mode
+            console.print(f"[yellow]Recherche {label}[/yellow] : {outcome.warning}")
+        hits = outcome.hits
+        if not hits:
+            console.print("[red]Aucun passage ne correspond a la question.[/red]")
+            raise typer.Exit(1)
 
         chat_model = model or str(cfg["ai"]["chat_model"])
         try:
@@ -1446,6 +1536,7 @@ def register(app: typer.Typer) -> None:
             payload = answer.to_dict()
             payload["lang"] = lang
             payload["top"] = top
+            payload["retrieval"] = {"mode": outcome.mode, "warning": outcome.warning}
             payload["index"] = info.to_dict()
             try:
                 json_out.parent.mkdir(parents=True, exist_ok=True)

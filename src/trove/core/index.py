@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,7 +27,8 @@ from trove.core import revise as revise_mod
 from trove.core.config import data_dir
 from trove.core.organize import Document
 
-INDEX_VERSION = "3"
+INDEX_VERSION = "4"
+VECTOR_FORMAT = "f32le"
 DEFAULT_EMBED_TIMEOUT = 60.0
 DEFAULT_CHAT_TIMEOUT = 120.0
 DEFAULT_TOP = 5
@@ -37,7 +39,10 @@ CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 200
 EMBED_BATCH = 32
 CACHE_LOOKUP_BATCH = 500
+DEFAULT_CACHE_MAX_ROWS = 50_000
 SNIPPET_DISPLAY = 280
+HYBRID_RRF_K = 60
+SEARCH_MODES = ("hybrid", "lexical", "semantic")
 
 EmbeddingFn = Callable[[Sequence[str], str, str, float], list[list[float]]]
 ChatFn = Callable[[Sequence[Mapping[str, str]], str, str, float], str]
@@ -64,7 +69,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     ordinal INTEGER NOT NULL,
     text TEXT NOT NULL,
     chunk_hash TEXT,
-    embedding TEXT,
+    embedding BLOB,
     UNIQUE(document_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_document ON chunks(document_id);
@@ -78,7 +83,7 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
     model TEXT NOT NULL,
     chunk_hash TEXT NOT NULL,
     dimensions INTEGER NOT NULL,
-    embedding TEXT NOT NULL,
+    embedding BLOB NOT NULL,
     last_used TEXT NOT NULL,
     PRIMARY KEY (model, chunk_hash)
 );
@@ -118,6 +123,23 @@ class SearchHit:
 
 
 @dataclass
+class SearchOutcome:
+    query: str
+    hits: list[SearchHit]
+    mode: str
+    warning: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "query": self.query,
+            "mode": self.mode,
+            "warning": self.warning,
+            "count": len(self.hits),
+            "results": [hit.to_dict() for hit in self.hits],
+        }
+
+
+@dataclass
 class IndexStats:
     path: str
     model: str
@@ -134,6 +156,7 @@ class IndexStats:
     embedded_chunks: int = 0
     semantic_skipped: bool = False
     semantic_skipped_chunks: int = 0
+    cache_evicted: int = 0
     coverage: float = 0.0
     stages: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -155,6 +178,7 @@ class IndexStats:
             "embedded_chunks": self.embedded_chunks,
             "semantic_skipped": self.semantic_skipped,
             "semantic_skipped_chunks": self.semantic_skipped_chunks,
+            "cache_evicted": self.cache_evicted,
             "coverage": round(self.coverage, 4),
             "stages": dict(self.stages),
             "warnings": list(self.warnings),
@@ -241,20 +265,16 @@ def _backfill_v2_cache(conn: sqlite3.Connection) -> None:
     model = meta.get("embed_model", "")
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     hashes: list[tuple[str, int]] = []
-    cache_rows: list[tuple[str, str, int, str, str]] = []
+    cache_rows: list[tuple[str, str, int, bytes, str]] = []
     for row in conn.execute("SELECT id, text, embedding FROM chunks"):
         chunk_hash = _hash_text(row["text"])
         hashes.append((chunk_hash, int(row["id"])))
         if not model or row["embedding"] is None:
             continue
-        try:
-            vector = json.loads(row["embedding"])
-            dimensions = len(vector)
-        except (TypeError, ValueError):
+        vector = _decode_vector(row["embedding"])
+        if not vector:
             continue
-        if not isinstance(vector, list) or dimensions < 1:
-            continue
-        cache_rows.append((model, chunk_hash, dimensions, row["embedding"], now))
+        cache_rows.append((model, chunk_hash, len(vector), _encode_vector(vector), now))
     with conn:
         if hashes:
             conn.executemany("UPDATE chunks SET chunk_hash = ? WHERE id = ?", hashes)
@@ -271,6 +291,52 @@ def _backfill_v2_cache(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_vectors(conn: sqlite3.Connection) -> None:
+    chunk_updates: list[tuple[bytes | None, int]] = []
+    cache_updates: list[tuple[bytes, int, str, str, str]] = []
+    cache_deletes: list[tuple[str, str]] = []
+    for row in conn.execute("SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL"):
+        if isinstance(row["embedding"], (bytes, bytearray, memoryview)):
+            continue
+        vector = _decode_vector(row["embedding"])
+        chunk_updates.append((_encode_vector(vector) if vector else None, int(row["id"])))
+    for row in conn.execute("SELECT model, chunk_hash, embedding FROM embedding_cache"):
+        if isinstance(row["embedding"], (bytes, bytearray, memoryview)):
+            continue
+        vector = _decode_vector(row["embedding"])
+        if not vector:
+            cache_deletes.append((str(row["model"]), str(row["chunk_hash"])))
+            continue
+        cache_updates.append(
+            (
+                _encode_vector(vector),
+                len(vector),
+                str(row["model"]),
+                str(row["chunk_hash"]),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            )
+        )
+    with conn:
+        if chunk_updates:
+            conn.executemany("UPDATE chunks SET embedding = ? WHERE id = ?", chunk_updates)
+        if cache_updates:
+            conn.executemany(
+                "UPDATE embedding_cache SET embedding = ?, dimensions = ?, last_used = ? "
+                "WHERE model = ? AND chunk_hash = ?",
+                [
+                    (embedding, dimensions, used_at, model, chunk_hash)
+                    for embedding, dimensions, model, chunk_hash, used_at in cache_updates
+                ],
+            )
+        if cache_deletes:
+            conn.executemany(
+                "DELETE FROM embedding_cache WHERE model = ? AND chunk_hash = ?",
+                cache_deletes,
+            )
+        _set_meta(conn, "vector_format", VECTOR_FORMAT)
+        _set_meta(conn, "index_version", INDEX_VERSION)
+
+
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
@@ -281,6 +347,12 @@ def _connect(path: Path) -> sqlite3.Connection:
     previous = row["value"] if row is not None else None
     if previous == "2":
         _upgrade_v2_columns(conn)
+        conn.executescript(SCHEMA)
+        _backfill_v2_cache(conn)
+        _migrate_vectors(conn)
+    elif previous == "3":
+        conn.executescript(SCHEMA)
+        _migrate_vectors(conn)
     elif previous is not None and previous != INDEX_VERSION:
         conn.executescript(
             "DROP TABLE IF EXISTS embedding_cache;"
@@ -290,12 +362,11 @@ def _connect(path: Path) -> sqlite3.Connection:
             "DROP TABLE IF EXISTS index_stages;"
             "DELETE FROM meta;"
         )
-    conn.executescript(SCHEMA)
-    if previous == "2":
-        _backfill_v2_cache(conn)
-    elif previous is not None and previous != INDEX_VERSION:
+        conn.executescript(SCHEMA)
         conn.execute("INSERT INTO meta (key, value) VALUES ('migrated_from', ?)", (previous,))
         conn.commit()
+    else:
+        conn.executescript(SCHEMA)
     return conn
 
 
@@ -361,6 +432,47 @@ def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _encode_vector(vector: Sequence[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *(float(value) for value in vector))
+
+
+def _decode_vector(value: object) -> list[float] | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        data = bytes(value)
+        if not data or len(data) % 4:
+            return None
+        try:
+            return [float(item) for item in struct.unpack(f"<{len(data) // 4}f", data)]
+        except (OverflowError, struct.error):
+            return None
+    try:
+        parsed = json.loads(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    try:
+        return [float(item) for item in parsed]
+    except (TypeError, ValueError):
+        return None
+
+
+def _vector_payload(value: object) -> bytes | list[float] | None:
+    """Keep BLOBs packed for the NumPy path, decode legacy JSON immediately."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        data = bytes(value)
+        if not data or len(data) % 4:
+            return None
+        return data
+    return _decode_vector(value)
+
+
+def _root_keys(roots: Sequence[str | Path] | None) -> list[str]:
+    return [_normalize_path(root) for root in roots] if roots else []
+
+
 def _under_any(path: str, roots: Sequence[str]) -> bool:
     candidate = os.path.normcase(path)
     for root in roots:
@@ -387,10 +499,7 @@ def _load_embedding_cache(
             (model, *batch),
         )
         for row in rows:
-            try:
-                vector = [float(value) for value in json.loads(row["embedding"])]
-            except (TypeError, ValueError):
-                continue
+            vector = _decode_vector(row["embedding"])
             if vector:
                 cached[str(row["chunk_hash"])] = vector
     return cached
@@ -412,10 +521,31 @@ def _store_embedding_cache(
             model,
             chunk_hash,
             len(vector),
-            json.dumps(list(vector), separators=(",", ":")),
+            _encode_vector(vector),
             used_at,
         ),
     )
+
+
+def _evict_embedding_cache(
+    conn: sqlite3.Connection,
+    model: str,
+    max_rows: int,
+) -> int:
+    if max_rows <= 0:
+        return 0
+    total = int(
+        conn.execute("SELECT COUNT(*) FROM embedding_cache WHERE model = ?", (model,)).fetchone()[0]
+    )
+    if total <= max_rows:
+        return 0
+    conn.execute(
+        "DELETE FROM embedding_cache WHERE model = ? AND rowid NOT IN ("
+        "SELECT rowid FROM embedding_cache WHERE model = ? "
+        "ORDER BY last_used DESC, rowid DESC LIMIT ?)",
+        (model, model, max_rows),
+    )
+    return total - max_rows
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -427,6 +557,59 @@ def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
     if left_norm == 0.0 or right_norm == 0.0:
         return 0.0
     return dot / (left_norm * right_norm)
+
+
+def _fallback_rank(
+    query_vector: Sequence[float],
+    vectors: Sequence[bytes | Sequence[float]],
+) -> list[float]:
+    scores: list[float] = []
+    for vector in vectors:
+        decoded = _decode_vector(vector) if isinstance(vector, bytes) else list(vector)
+        scores.append(_cosine(query_vector, decoded) if decoded else 0.0)
+    return scores
+
+
+def _rank_vectors(
+    query_vector: Sequence[float],
+    vectors: Sequence[bytes | Sequence[float]],
+) -> list[float]:
+    """Return cosine scores, using NumPy when the optional extra is installed."""
+    if not vectors:
+        return []
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - depends on the optional search extra
+        return _fallback_rank(query_vector, vectors)
+    query = np.asarray(query_vector, dtype=float)
+    if query.ndim != 1 or query.shape[0] == 0:
+        return [0.0 for _ in vectors]
+    packed: list[bytes] = []
+    for vector in vectors:
+        if not isinstance(vector, bytes):
+            packed = []
+            break
+        packed.append(vector)
+    if packed:
+        width = len(query_vector)
+        if any(len(vector) != width * 4 for vector in packed):
+            return _fallback_rank(query_vector, vectors)
+        matrix = np.frombuffer(b"".join(packed), dtype="<f4").reshape(len(packed), width)
+    else:
+        try:
+            matrix = np.asarray(vectors, dtype=float)
+        except (TypeError, ValueError):  # pragma: no cover - ragged / corrupted vectors
+            return _fallback_rank(query_vector, vectors)
+        if matrix.ndim != 2 or matrix.shape[1] != query.shape[0]:
+            return _fallback_rank(query_vector, vectors)
+    query_norm = float(np.linalg.norm(query))
+    if query_norm == 0.0:
+        return [0.0 for _ in vectors]
+    norms = np.linalg.norm(matrix, axis=1)
+    norms[norms == 0.0] = 1.0
+    scores = (matrix @ query) / (norms * query_norm)
+    np.clip(scores, -1.0, 1.0, out=scores)
+    return [float(score) for score in scores]
 
 
 def chunk_text(
@@ -535,6 +718,7 @@ def build_index(
     prune_missing: bool = True,
     content_ids: Mapping[str, int | None] | None = None,
     content_hashes: Mapping[str, str | None] | None = None,
+    cache_max_rows: int = DEFAULT_CACHE_MAX_ROWS,
 ) -> IndexStats:
     """Build lexical and semantic index stages; unchanged documents are skipped."""
     if not model:
@@ -545,6 +729,8 @@ def build_index(
         raise RagError("Taille de lot invalide.")
     if budget is not None and budget < 0:
         raise RagError("Budget invalide.")
+    if cache_max_rows < 0:
+        raise RagError("Limite du cache d'embeddings invalide.")
 
     target = Path(db_path) if db_path is not None else index_path()
     warnings: list[str] = []
@@ -757,6 +943,7 @@ def build_index(
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         written = False
         lexical_chunks = 0
+        cache_evicted = 0
         with conn:
             if reset:
                 conn.execute("DELETE FROM chunks_fts")
@@ -815,9 +1002,7 @@ def build_index(
                             ordinal,
                             chunk,
                             chunk_hash,
-                            json.dumps(stored, separators=(",", ":"))
-                            if stored is not None
-                            else None,
+                            _encode_vector(stored) if stored is not None else None,
                         ),
                     )
                     conn.execute(
@@ -826,7 +1011,9 @@ def build_index(
                     )
             for chunk_hash, vector in cache_updates.items():
                 _store_embedding_cache(conn, model, chunk_hash, vector, now)
+            cache_evicted = _evict_embedding_cache(conn, model, cache_max_rows)
             _set_meta(conn, "index_version", INDEX_VERSION)
+            _set_meta(conn, "vector_format", VECTOR_FORMAT)
             _set_meta(conn, "embed_model", model)
             _set_meta(conn, "built_at", now)
             if dimensions:
@@ -886,6 +1073,7 @@ def build_index(
         embedded_chunks=embedded_chunks,
         semantic_skipped=semantic_skipped,
         semantic_skipped_chunks=max(0, chunks_total - embedded_chunks),
+        cache_evicted=cache_evicted,
         coverage=coverage,
         stages=stages,
         warnings=warnings,
@@ -928,6 +1116,8 @@ def search(
     top_k: int = DEFAULT_TOP,
     timeout: float = DEFAULT_EMBED_TIMEOUT,
     embedder: EmbeddingFn | None = None,
+    roots: Sequence[str | Path] | None = None,
+    raise_on_empty: bool = True,
 ) -> list[SearchHit]:
     """Embed a question and return the closest indexed chunks."""
     if not question.strip():
@@ -938,6 +1128,7 @@ def search(
     if not target.exists():
         raise RagError("Index introuvable. Lance : trove index <dossier>.")
 
+    root_keys = _root_keys(roots)
     conn = _connect(target)
     try:
         meta = _read_meta(conn)
@@ -948,40 +1139,62 @@ def search(
                 f"Utilise --embed-model {built} ou relance : trove index <dossier> --rebuild."
             )
         rows = conn.execute(
-            "SELECT c.text, c.embedding, c.ordinal, d.path "
+            "SELECT c.id, c.embedding, c.ordinal, d.path "
             "FROM chunks c JOIN documents d ON d.id = c.document_id"
         ).fetchall()
+        if not rows:
+            if raise_on_empty:
+                raise RagError("Index vide. Lance : trove index <dossier>.")
+            return []
+
+        embed_fn = embedder or organize.ollama_embed
+        query = embed_fn([question], model, host, timeout)
+        if len(query) != 1:
+            raise RagError("Reponse d'embedding incomplete.")
+        query_vector = [float(value) for value in query[0]]
+        dimensions = meta.get("dimensions")
+        if dimensions and dimensions.isdigit() and int(dimensions) != len(query_vector):
+            raise RagError(
+                "Dimension d'embedding incompatible avec l'index. "
+                "Relance : trove index <dossier> --rebuild."
+            )
+
+        candidates: list[tuple[sqlite3.Row, bytes | list[float]]] = []
+        for row in rows:
+            if root_keys and not _under_any(row["path"], root_keys):
+                continue
+            vector = _vector_payload(row["embedding"])
+            if vector is None:
+                continue
+            candidates.append((row, vector))
+        if not candidates:
+            if raise_on_empty:
+                raise RagError("Aucun passage exploitable dans l'index.")
+            return []
+        scores = _rank_vectors(query_vector, [vector for _, vector in candidates])
+        ranked = [(row, score) for (row, _), score in zip(candidates, scores, strict=True)]
+        ranked.sort(key=lambda item: (-item[1], item[0]["path"], item[0]["ordinal"]))
+        selected = ranked[: max(1, top_k)]
+        chunk_ids = [int(row["id"]) for row, _ in selected]
+        placeholders = ",".join("?" for _ in chunk_ids)
+        texts = {
+            int(row["id"]): str(row["text"])
+            for row in conn.execute(
+                f"SELECT id, text FROM chunks WHERE id IN ({placeholders})",
+                chunk_ids,
+            )
+        }
+        return [
+            SearchHit(
+                path=row["path"],
+                text=texts.get(int(row["id"]), ""),
+                score=score,
+                ordinal=row["ordinal"],
+            )
+            for row, score in selected
+        ]
     finally:
         conn.close()
-    if not rows:
-        raise RagError("Index vide. Lance : trove index <dossier>.")
-
-    embed_fn = embedder or organize.ollama_embed
-    query = embed_fn([question], model, host, timeout)
-    if len(query) != 1:
-        raise RagError("Reponse d'embedding incomplete.")
-    query_vector = [float(value) for value in query[0]]
-    dimensions = meta.get("dimensions")
-    if dimensions and dimensions.isdigit() and int(dimensions) != len(query_vector):
-        raise RagError(
-            "Dimension d'embedding incompatible avec l'index. "
-            "Relance : trove index <dossier> --rebuild."
-        )
-
-    hits: list[SearchHit] = []
-    for row in rows:
-        try:
-            vector = [float(value) for value in json.loads(row["embedding"])]
-        except (ValueError, TypeError):
-            continue
-        score = _cosine(query_vector, vector)
-        hits.append(
-            SearchHit(path=row["path"], text=row["text"], score=score, ordinal=row["ordinal"])
-        )
-    if not hits:
-        raise RagError("Aucun passage exploitable dans l'index.")
-    hits.sort(key=lambda hit: (-hit.score, hit.path, hit.ordinal))
-    return hits[: max(1, top_k)]
 
 
 _FTS_TOKEN = re.compile(r"[\w]+", re.UNICODE)
@@ -998,6 +1211,8 @@ def lexical_search(
     question: str,
     db_path: Path | None = None,
     top_k: int = DEFAULT_TOP,
+    roots: Sequence[str | Path] | None = None,
+    raise_on_empty: bool = True,
 ) -> list[SearchHit]:
     """Search the FTS5 lexical index without calling Ollama."""
     if not question.strip():
@@ -1006,20 +1221,23 @@ def lexical_search(
     if not target.exists():
         raise RagError("Index introuvable. Lance : trove index <dossier>.")
 
+    root_keys = _root_keys(roots)
+    sql = (
+        "SELECT f.chunk_id, f.path, f.text, c.ordinal, bm25(chunks_fts) AS rank "
+        "FROM chunks_fts f JOIN chunks c ON c.id = f.chunk_id "
+        "WHERE chunks_fts MATCH ? ORDER BY rank"
+    )
+    params: list[object] = [_fts_query(question)]
+    if not root_keys:
+        sql += " LIMIT ?"
+        params.append(max(1, top_k))
     conn = _connect(target)
     try:
-        rows = conn.execute(
-            "SELECT f.chunk_id, f.path, f.text, c.ordinal, bm25(chunks_fts) AS rank "
-            "FROM chunks_fts f JOIN chunks c ON c.id = f.chunk_id "
-            "WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-            (_fts_query(question), max(1, top_k)),
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.OperationalError as exc:
         raise RagError(f"Index lexical indisponible : {exc}") from None
     finally:
         conn.close()
-    if not rows:
-        raise RagError("Aucun passage lexical ne correspond a la question.")
     hits = [
         SearchHit(
             path=row["path"],
@@ -1028,9 +1246,108 @@ def lexical_search(
             ordinal=row["ordinal"],
         )
         for row in rows
+        if not root_keys or _under_any(row["path"], root_keys)
     ]
+    if not hits:
+        if raise_on_empty:
+            raise RagError("Aucun passage lexical ne correspond a la question.")
+        return []
     hits.sort(key=lambda hit: (-hit.score, hit.path, hit.ordinal))
     return hits[: max(1, top_k)]
+
+
+def _rrf_fuse(result_lists: Sequence[Sequence[SearchHit]], top_k: int) -> list[SearchHit]:
+    scores: dict[tuple[str, int], float] = {}
+    representatives: dict[tuple[str, int], SearchHit] = {}
+    for hits in result_lists:
+        for rank, hit in enumerate(hits, 1):
+            key = (hit.path, hit.ordinal)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (HYBRID_RRF_K + rank)
+            representatives.setdefault(key, hit)
+    ordered = sorted(
+        scores.items(),
+        key=lambda item: (-item[1], item[0][0], item[0][1]),
+    )
+    fused = []
+    for key, score in ordered:
+        hit = representatives[key]
+        fused.append(SearchHit(path=hit.path, text=hit.text, score=score, ordinal=hit.ordinal))
+    return fused[: max(1, top_k)]
+
+
+def search_index(
+    question: str,
+    model: str,
+    host: str = "http://127.0.0.1:11434",
+    db_path: Path | None = None,
+    top_k: int = DEFAULT_TOP,
+    timeout: float = DEFAULT_EMBED_TIMEOUT,
+    embedder: EmbeddingFn | None = None,
+    roots: Sequence[str | Path] | None = None,
+    mode: str = "hybrid",
+) -> SearchOutcome:
+    """Run lexical, semantic or hybrid retrieval and report the actual mode."""
+    requested = mode.strip().lower()
+    if requested not in SEARCH_MODES:
+        raise RagError(f"Mode de recherche inconnu : {mode} (choix: {', '.join(SEARCH_MODES)}).")
+
+    if requested == "lexical":
+        hits = lexical_search(
+            question, db_path=db_path, top_k=top_k, roots=roots, raise_on_empty=False
+        )
+        return SearchOutcome(question, hits, "lexical")
+    if requested == "semantic":
+        hits = search(
+            question,
+            model,
+            host=host,
+            db_path=db_path,
+            top_k=top_k,
+            timeout=timeout,
+            embedder=embedder,
+            roots=roots,
+            raise_on_empty=False,
+        )
+        return SearchOutcome(question, hits, "semantic")
+
+    lexical_error: RagError | None = None
+    semantic_error: Exception | None = None
+    lexical_hits: list[SearchHit] = []
+    semantic_hits: list[SearchHit] = []
+    try:
+        lexical_hits = lexical_search(
+            question, db_path=db_path, top_k=max(1, top_k) * 2, roots=roots, raise_on_empty=False
+        )
+    except RagError as exc:
+        lexical_error = exc
+    try:
+        semantic_hits = search(
+            question,
+            model,
+            host=host,
+            db_path=db_path,
+            top_k=max(1, top_k) * 2,
+            timeout=timeout,
+            embedder=embedder,
+            roots=roots,
+            raise_on_empty=False,
+        )
+    except (organize.EmbeddingError, RagError) as exc:
+        semantic_error = exc
+
+    if lexical_hits and semantic_hits:
+        return SearchOutcome(question, _rrf_fuse([lexical_hits, semantic_hits], top_k), "hybrid")
+    if lexical_hits:
+        warning = f"Semantique indisponible : {semantic_error}" if semantic_error else ""
+        return SearchOutcome(question, lexical_hits[: max(1, top_k)], "lexical", warning)
+    if semantic_hits:
+        warning = f"Lexical indisponible : {lexical_error}" if lexical_error else ""
+        return SearchOutcome(question, semantic_hits[: max(1, top_k)], "semantic", warning)
+    if lexical_error and semantic_error:
+        raise RagError(
+            f"Recherche impossible (lexical: {lexical_error}; semantique: {semantic_error})"
+        )
+    return SearchOutcome(question, [], "hybrid")
 
 
 def _answer_language(lang: str) -> str:

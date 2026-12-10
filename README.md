@@ -75,6 +75,7 @@ trove organize ~/Documents           # propose topic folders (dry-run, review)
 trove revise ~/Documents --quiz 3    # flashcards + quiz via local Ollama
 
 trove index ~/Documents              # build/update the local retrieval index
+trove search "mitose" --mode hybrid   # retrieve passages without the chat model
 trove ask "Que dit mon cours ?"      # cited answer from indexed documents
 ```
 

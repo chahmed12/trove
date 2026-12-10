@@ -339,6 +339,228 @@ def test_v2_index_migration_reuses_embeddings(tmp_path):
     assert chunk_hash
 
 
+def test_vector_codec_round_trip_and_invalid_blob():
+    packed = index_module._encode_vector([1.0, -2.5, 0.0])
+    assert isinstance(packed, bytes)
+    assert index_module._decode_vector(packed) == pytest.approx([1.0, -2.5, 0.0])
+    assert index_module._decode_vector(None) is None
+    assert index_module._decode_vector(b"") is None
+    assert index_module._decode_vector(b"\x00\x01") is None
+    assert index_module._decode_vector("not json") is None
+
+
+def test_rank_vectors_bytes_and_fallback():
+    packed = index_module._encode_vector([1.0, 0.0])
+    orthogonal = index_module._encode_vector([0.0, 1.0])
+    zero = index_module._encode_vector([0.0, 0.0])
+    scores = index_module._rank_vectors([1.0, 0.0], [packed, orthogonal, zero])
+    assert scores == pytest.approx([1.0, 0.0, 0.0])
+    assert index_module._rank_vectors([0.0, 0.0], [packed]) == [0.0]
+    assert index_module._rank_vectors([1.0, 0.0], []) == []
+    assert index_module._rank_vectors([1.0, 0.0], [b"\x00\x01"]) == [0.0]
+    assert index_module._fallback_rank([1.0, 0.0], [packed, [0.0, 1.0]]) == pytest.approx(
+        [1.0, 0.0]
+    )
+    assert index_module._fallback_rank([1.0, 0.0], [b"\x00\x01"]) == [0.0]
+    assert index_module._rank_vectors([1.0, 0.0], [packed, [0.0, 1.0]]) == pytest.approx([1.0, 0.0])
+
+
+def test_build_evicts_embedding_cache_lru(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(
+        _documents(),
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        cache_max_rows=1,
+    )
+    assert stats.cache_evicted == 1
+    assert stats.to_dict()["cache_evicted"] == 1
+    conn = index_module._connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    extra = _documents() + [Document(path=Path("c.txt"), text="La mitose encore.")]
+    unlimited = index_module.build_index(
+        extra,
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        cache_max_rows=0,
+    )
+    assert unlimited.cache_evicted == 0
+    conn = index_module._connect(db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM embedding_cache").fetchone()[0] == 2
+    finally:
+        conn.close()
+
+    with pytest.raises(index_module.RagError, match="cache"):
+        index_module.build_index(
+            _documents(),
+            model="test-embed",
+            db_path=db,
+            embedder=_embed,
+            cache_max_rows=-1,
+        )
+
+
+def test_v3_index_migrates_json_vectors_to_blob(tmp_path):
+    db, _ = _build(tmp_path)
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'index_version'")
+        conn.execute("DELETE FROM meta WHERE key = 'vector_format'")
+        for chunk_id, text in conn.execute("SELECT id, text FROM chunks").fetchall():
+            conn.execute(
+                "UPDATE chunks SET embedding = ? WHERE id = ?",
+                (json.dumps(_vector(text)), chunk_id),
+            )
+        conn.execute(
+            "UPDATE embedding_cache SET embedding = ?",
+            (json.dumps([1.0, 0.0, 0.0]),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    conn = index_module._connect(db)
+    try:
+        rows = conn.execute("SELECT typeof(embedding) AS kind, embedding FROM chunks").fetchall()
+        cached = conn.execute(
+            "SELECT typeof(embedding) AS kind, embedding FROM embedding_cache"
+        ).fetchall()
+        meta = {row["key"]: row["value"] for row in conn.execute("SELECT key, value FROM meta")}
+    finally:
+        conn.close()
+
+    assert {row["kind"] for row in rows} == {"blob"}
+    assert {row["kind"] for row in cached} == {"blob"}
+    decoded = [index_module._decode_vector(row["embedding"]) for row in rows]
+    assert any(vector == pytest.approx([1.0, 0.0, 0.0]) for vector in decoded if vector)
+    assert meta["index_version"] == index_module.INDEX_VERSION
+    assert meta["vector_format"] == index_module.VECTOR_FORMAT
+    hits = index_module.search("mitose", "test-embed", db_path=db, embedder=_embed)
+    assert hits[0].path.endswith("bio.txt")
+
+
+def test_search_index_modes_and_rrf(tmp_path):
+    db, _ = _build(tmp_path)
+
+    hybrid = index_module.search_index("mitose", "test-embed", db_path=db, embedder=_embed, top_k=2)
+    assert hybrid.mode == "hybrid"
+    assert hybrid.warning == ""
+    assert hybrid.hits[0].path.endswith("bio.txt")
+    assert 0.0 < hybrid.hits[0].score < 1.0
+    assert hybrid.to_dict()["count"] == len(hybrid.hits)
+    keys = [(hit.path, hit.ordinal) for hit in hybrid.hits]
+    assert len(keys) == len(set(keys))
+
+    lexical = index_module.search_index(
+        "mitose", "test-embed", db_path=db, embedder=_embed, mode="lexical"
+    )
+    assert lexical.mode == "lexical"
+    assert lexical.hits[0].path.endswith("bio.txt")
+
+    semantic = index_module.search_index(
+        "mitose", "test-embed", db_path=db, embedder=_embed, mode="semantic"
+    )
+    assert semantic.mode == "semantic"
+    assert semantic.hits[0].score == pytest.approx(1.0)
+
+
+def test_search_index_falls_back_to_semantic_without_lexical(tmp_path):
+    db, _ = _build(tmp_path)
+    outcome = index_module.search_index(
+        "a", "test-embed", db_path=db, embedder=_embed, mode="hybrid"
+    )
+    assert outcome.mode == "semantic"
+    assert "Lexical indisponible" in outcome.warning
+    assert outcome.hits
+
+
+def test_search_index_falls_back_to_lexical_without_embeddings(tmp_path, monkeypatch):
+    db, _ = _build(tmp_path)
+
+    def boom(texts, model, host, timeout):
+        raise index_module.organize.EmbeddingError("down")
+
+    monkeypatch.setattr(index_module.organize, "ollama_embed", boom)
+    outcome = index_module.search_index("mitose", "test-embed", db_path=db, mode="hybrid")
+    assert outcome.mode == "lexical"
+    assert "Semantique indisponible" in outcome.warning
+    assert outcome.hits[0].path.endswith("bio.txt")
+
+
+def test_search_index_reports_both_failures_and_empty_results(tmp_path, monkeypatch):
+    db, _ = _build(tmp_path)
+    empty = index_module.search_index(
+        "introuvable", "test-embed", db_path=db, embedder=_embed, mode="lexical"
+    )
+    assert empty.mode == "lexical"
+    assert empty.hits == []
+
+    def boom(texts, model, host, timeout):
+        raise index_module.organize.EmbeddingError("down")
+
+    monkeypatch.setattr(index_module.organize, "ollama_embed", boom)
+    with pytest.raises(index_module.RagError, match="Recherche impossible"):
+        index_module.search_index("a", "test-embed", db_path=db, mode="hybrid")
+    with pytest.raises(index_module.organize.EmbeddingError):
+        index_module.search_index("mitose", "test-embed", db_path=db, mode="semantic")
+    with pytest.raises(index_module.RagError, match="sans terme"):
+        index_module.search_index("a", "test-embed", db_path=db, mode="lexical")
+    with pytest.raises(index_module.RagError, match="Mode de recherche"):
+        index_module.search_index("mitose", "test-embed", db_path=db, mode="bogus")
+
+    conn = index_module._connect(db)
+    try:
+        conn.execute("DELETE FROM chunks")
+        conn.commit()
+    finally:
+        conn.close()
+    no_chunks = index_module.search_index(
+        "mitose", "test-embed", db_path=db, embedder=_embed, mode="semantic"
+    )
+    assert no_chunks.hits == []
+
+
+def test_hybrid_search_filters_by_roots(tmp_path):
+    first_root = tmp_path / "one"
+    second_root = tmp_path / "two"
+    first_root.mkdir()
+    second_root.mkdir()
+    first = first_root / "bio.txt"
+    second = second_root / "plantes.txt"
+    first.write_text("La mitose est une division cellulaire.", encoding="utf-8")
+    second.write_text("La mitose des plantes est differente.", encoding="utf-8")
+    db = tmp_path / "index.sqlite3"
+    index_module.build_index(
+        [
+            Document(path=first, text="La mitose est une division cellulaire."),
+            Document(path=second, text="La mitose des plantes est differente."),
+        ],
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        roots=[first_root, second_root],
+    )
+
+    hybrid = index_module.search_index(
+        "mitose", "test-embed", db_path=db, embedder=_embed, roots=[first_root]
+    )
+    assert hybrid.hits
+    assert all(hit.path.endswith("bio.txt") for hit in hybrid.hits)
+
+    lexical = index_module.search_index(
+        "mitose", "test-embed", db_path=db, mode="lexical", roots=[second_root]
+    )
+    assert lexical.hits
+    assert all(hit.path.endswith("plantes.txt") for hit in lexical.hits)
+
+
 def test_lexical_stage_without_embeddings(tmp_path):
     db = tmp_path / "index.sqlite3"
     stats = index_module.build_index(_documents(), model="test-embed", db_path=db, semantic=False)

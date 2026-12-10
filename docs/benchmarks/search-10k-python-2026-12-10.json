@@ -1,0 +1,27 @@
+{
+  "generated_at": "2026-12-10T14:55:11+00:00",
+  "python": "3.11",
+  "results": {
+    "count": 10000,
+    "dimensions": 384,
+    "repeat": 5,
+    "prepare_s": 0.616,
+    "db_size_mb": 23.04,
+    "numpy": false,
+    "semantic_s": {
+      "p50": 1.068,
+      "p95": 1.1776,
+      "max": 1.1776
+    },
+    "lexical_s": {
+      "p50": 0.0031,
+      "p95": 0.0035,
+      "max": 0.0035
+    },
+    "hybrid_s": {
+      "p50": 1.0931,
+      "p95": 1.1523,
+      "max": 1.1523
+    }
+  }
+}

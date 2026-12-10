@@ -15,9 +15,10 @@ unreachable host.
 4. Pull a missing model with the printed `ollama pull ...` command.
 
 `index` does not fail when Ollama is unavailable: it builds the lexical FTS5
-index and reports partial semantic coverage. `ask` then falls back to lexical
-retrieval, but still needs the chat model to write the final answer.
-`organize` likewise falls back to local lexical similarity.
+index and reports partial semantic coverage. `search` and `ask` then fall back to
+lexical retrieval; `ask` still needs the chat model to write the final answer.
+`trove search --mode lexical` never calls Ollama. `organize` likewise falls back
+to local lexical similarity.
 
 ## The embedding model changed
 
@@ -44,6 +45,28 @@ Removal is intentionally disabled when `--max-files` truncates the scan or when
 `--no-recursive` is used, to avoid deleting entries that were merely not
 visited. Run `trove index <root> --rebuild` to re-lexicalize the current view;
 cached vectors for the same model are reused.
+
+## Slow search on a large index
+
+Exact semantic search ranks every stored vector. At tens of thousands of chunks
+the pure-Python path becomes the bottleneck; install the optional extra to use
+NumPy ranking:
+
+```bash
+uv sync --extra search
+```
+
+Results and ordering are identical, only speed changes. Lexical (`--mode
+lexical`) search stays in the low milliseconds regardless of index size. See
+[benchmarks.md](benchmarks.md) for measured 10k/100k numbers and
+`bench/search_index.py` to reproduce them.
+
+## The embedding cache keeps growing
+
+The cache is bounded per model (`--cache-max-rows`, default `50000`). When the
+limit is exceeded, `trove index` drops the least recently used rows and reports
+`cache(s) evince(s)` in text output and `cache_evicted` in JSON. `0` disables
+eviction. Eviction only affects reusable vectors, never indexed chunks.
 
 ## `No documents` or an empty index
 
