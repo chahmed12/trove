@@ -33,7 +33,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
   found.
 - The embedding cache is bounded per model and evicts least recently used rows;
   `trove index` reports evictions in text and JSON output, and `--cache-max-rows`
-  controls the limit.
+  controls the limit. Cache hits now refresh `last_used`, so eviction follows real
+  usage.
+- `--cache-max-age-days` expires embedding-cache rows that have not been reused
+  recently, and `--optimize` compacts the FTS5 index, refreshes SQLite statistics
+  and checkpoints the WAL.
+- The index now runs in SQLite WAL mode with `synchronous=NORMAL` for faster
+  concurrent reads and cheaper commits. A non-WAL filesystem falls back safely.
 
 ## [1.0.0] - 2026-12-05
 

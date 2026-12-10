@@ -786,6 +786,23 @@ def test_index_reports_cache_evictions(tmp_path, monkeypatch, isolated_config, i
     assert payload["cache_evicted"] == 1
 
 
+def test_index_invalid_cache_max_age_days(tmp_path, isolated_config, isolated_data):
+    result = runner.invoke(app, ["index", str(tmp_path), "--cache-max-age-days", "-1"])
+    assert result.exit_code == 1
+    assert "cache-max-age-days" in result.stdout
+
+
+def test_index_optimize_reports_maintenance(tmp_path, monkeypatch, isolated_config, isolated_data):
+    _write_index_docs(tmp_path)
+    _patch_index_embed(monkeypatch)
+    stats = tmp_path / "stats.json"
+    result = runner.invoke(app, ["index", str(tmp_path), "--optimize", "--json", str(stats)])
+    assert result.exit_code == 0, result.stdout
+    assert "Maintenance SQLite" in result.stdout
+    payload = json.loads(stats.read_text(encoding="utf-8"))
+    assert payload["optimized"] is True
+
+
 def test_index_embedding_unavailable_keeps_lexical_index(
     tmp_path, monkeypatch, isolated_config, isolated_data
 ):

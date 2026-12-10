@@ -240,7 +240,15 @@ lexical index is still built and `ask` falls back to it.
 | `--semantic/--no-semantic` | Compute local embeddings (default: on). |
 | `--budget SECONDS` | Stop the semantic stage after this many seconds (`0` = no limit). |
 | `--cache-max-rows INT` | Keep at most this many embedding-cache rows per model (`0` = unlimited, default `50000`); least recently used rows are evicted. |
+| `--cache-max-age-days INT` | Purge cache rows not used for this many days (`0` = disabled). |
+| `--optimize` | Compact the FTS5 index, run `ANALYZE`/`PRAGMA optimize` and checkpoint the WAL. |
 | `--json PATH` | Write statistics, coverage, removals, embedding reuse, cache evictions and stages as JSON. |
+
+The index uses SQLite WAL mode with `synchronous=NORMAL`. Cache hits refresh
+`last_used`, so eviction is a true least-recently-used policy. Run
+`trove index <root> --optimize` after large rebuilds or many deletions to
+compact the FTS index and refresh query-planner statistics; it is safe to run
+repeatedly and never touches your documents.
 
 ### `trove search QUERY`
 

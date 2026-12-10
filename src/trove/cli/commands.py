@@ -1235,6 +1235,16 @@ def register(app: typer.Typer) -> None:
             "--cache-max-rows",
             help="Lignes max dans le cache d'embeddings (0 = illimite).",
         ),
+        cache_max_age_days: int = typer.Option(
+            0,
+            "--cache-max-age-days",
+            help="Purger les embeddings du cache inutilises depuis N jours (0 = desactive).",
+        ),
+        optimize: bool = typer.Option(
+            False,
+            "--optimize",
+            help="Compacter l'index FTS et rafraichir les statistiques SQLite.",
+        ),
         json_out: Path | None = typer.Option(None, "--json", help="Ecrire les statistiques JSON."),
     ) -> None:
         """Index local text documents for retrieval with trove ask."""
@@ -1246,6 +1256,9 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(1)
         if cache_max_rows < 0:
             console.print("[red]--cache-max-rows doit etre >= 0.[/red]")
+            raise typer.Exit(1)
+        if cache_max_age_days < 0:
+            console.print("[red]--cache-max-age-days doit etre >= 0.[/red]")
             raise typer.Exit(1)
 
         cfg = load_config()
@@ -1302,6 +1315,8 @@ def register(app: typer.Typer) -> None:
                 content_ids=content_ids,
                 content_hashes=content_hashes,
                 cache_max_rows=cache_max_rows,
+                cache_max_age_days=cache_max_age_days,
+                optimize=optimize,
             )
         except organize_mod.EmbeddingError as exc:
             console.print(f"[red]Indexation impossible[/red] : {exc}")
@@ -1327,13 +1342,16 @@ def register(app: typer.Typer) -> None:
             else ""
         )
         removed = f" · {stats.removed} retire(s)" if stats.removed else ""
-        evicted = f" · {stats.cache_evicted} cache(s) evince(s)" if stats.cache_evicted else ""
+        cache_removed = stats.cache_evicted + stats.cache_expired
+        evicted = f" · {cache_removed} cache(s) evince(s)" if cache_removed else ""
         console.print(
             f"[green]{stats.chunks_indexed} bloc(s) indexes[/green]{reuse} · "
             f"{stats.added} ajoute(s) · {stats.updated} mis a jour{removed} · "
             f"{stats.skipped} ignore(s) · total {stats.chunks_total} bloc(s) · "
             f"couverture {coverage}{evicted}"
         )
+        if stats.optimized:
+            console.print("[green]Maintenance SQLite[/green] : FTS compacte, statistiques a jour.")
         console.print(
             "Etapes : " + " · ".join(f"{stage}={status}" for stage, status in stats.stages.items())
         )
@@ -1368,6 +1386,8 @@ def register(app: typer.Typer) -> None:
                     "reused": stats.reused_chunks,
                     "computed": stats.chunks_embedded,
                     "cache_evicted": stats.cache_evicted,
+                    "cache_expired": stats.cache_expired,
+                    "optimized": stats.optimized,
                     "coverage": round(stats.coverage, 4),
                     "semantic_skipped": stats.semantic_skipped,
                 }

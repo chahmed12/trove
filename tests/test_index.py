@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -405,6 +406,85 @@ def test_build_evicts_embedding_cache_lru(tmp_path):
             embedder=_embed,
             cache_max_rows=-1,
         )
+
+
+def test_cache_lookup_touches_last_used(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    conn = index_module._connect(db)
+    old = "2020-01-01T00:00:00+00:00"
+    touched = "2026-12-10T12:00:00+00:00"
+    try:
+        index_module._store_embedding_cache(conn, "m", "h1", [1.0, 0.0], old)
+        index_module._store_embedding_cache(conn, "m", "h2", [0.0, 1.0], old)
+        conn.commit()
+        cached = index_module._load_embedding_cache(conn, "m", ["h1", "missing"], touched)
+        conn.commit()
+        rows = {
+            row["chunk_hash"]: row["last_used"]
+            for row in conn.execute("SELECT chunk_hash, last_used FROM embedding_cache")
+        }
+    finally:
+        conn.close()
+    assert set(cached) == {"h1"}
+    assert rows["h1"] == touched
+    assert rows["h2"] == old
+
+
+def test_build_purges_expired_embedding_cache(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    fresh = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn = index_module._connect(db)
+    try:
+        index_module._store_embedding_cache(
+            conn, "test-embed", "old", [1.0], "2020-01-01T00:00:00+00:00"
+        )
+        index_module._store_embedding_cache(conn, "test-embed", "fresh", [1.0], fresh)
+        conn.commit()
+    finally:
+        conn.close()
+
+    stats = index_module.build_index(
+        _documents(),
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        cache_max_age_days=30,
+    )
+    assert stats.cache_expired == 1
+    assert stats.to_dict()["cache_expired"] == 1
+    conn = index_module._connect(db)
+    try:
+        hashes = {
+            row["chunk_hash"] for row in conn.execute("SELECT chunk_hash FROM embedding_cache")
+        }
+    finally:
+        conn.close()
+    assert "old" not in hashes
+    assert "fresh" in hashes
+
+    with pytest.raises(index_module.RagError, match="retention"):
+        index_module.build_index(
+            _documents(),
+            model="test-embed",
+            db_path=db,
+            embedder=_embed,
+            cache_max_age_days=-1,
+        )
+
+
+def test_build_optimize_compacts_index(tmp_path):
+    db = tmp_path / "index.sqlite3"
+    stats = index_module.build_index(
+        _documents(),
+        model="test-embed",
+        db_path=db,
+        embedder=_embed,
+        optimize=True,
+    )
+    assert stats.optimized is True
+    assert stats.to_dict()["optimized"] is True
+    hits = index_module.lexical_search("mitose", db_path=db)
+    assert hits[0].path.endswith("bio.txt")
 
 
 def test_v3_index_migrates_json_vectors_to_blob(tmp_path):

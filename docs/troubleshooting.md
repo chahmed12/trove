@@ -63,10 +63,27 @@ lexical`) search stays in the low milliseconds regardless of index size. See
 
 ## The embedding cache keeps growing
 
-The cache is bounded per model (`--cache-max-rows`, default `50000`). When the
-limit is exceeded, `trove index` drops the least recently used rows and reports
-`cache(s) evince(s)` in text output and `cache_evicted` in JSON. `0` disables
-eviction. Eviction only affects reusable vectors, never indexed chunks.
+The cache is bounded per model (`--cache-max-rows`, default `50000`). Cache
+hits refresh the row's `last_used` timestamp, so eviction is genuinely
+least-recently-used. When the limit is exceeded, `trove index` drops the oldest
+rows and reports `cache(s) evince(s)` in text output and `cache_evicted` in
+JSON. `0` disables the size limit.
+
+To drop vectors that have not been reused for a while, add
+`--cache-max-age-days N`; removed rows are reported as `cache_expired`. Both
+policies only affect reusable vectors, never indexed chunks, and removed cache
+rows are simply recomputed on the next build.
+
+## The index feels slower over time
+
+After many rebuilds or deletions, run maintenance:
+
+```bash
+trove index <root> --optimize
+```
+
+This compacts the FTS5 index, runs `ANALYZE`/`PRAGMA optimize` and checkpoints
+the WAL. It is safe to repeat and does not re-embed unchanged documents.
 
 ## `No documents` or an empty index
 

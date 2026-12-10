@@ -9,6 +9,7 @@ machine except to the configured Ollama host.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -19,7 +20,7 @@ import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from trove.core import organize
@@ -157,6 +158,8 @@ class IndexStats:
     semantic_skipped: bool = False
     semantic_skipped_chunks: int = 0
     cache_evicted: int = 0
+    cache_expired: int = 0
+    optimized: bool = False
     coverage: float = 0.0
     stages: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -179,6 +182,8 @@ class IndexStats:
             "semantic_skipped": self.semantic_skipped,
             "semantic_skipped_chunks": self.semantic_skipped_chunks,
             "cache_evicted": self.cache_evicted,
+            "cache_expired": self.cache_expired,
+            "optimized": self.optimized,
             "coverage": round(self.coverage, 4),
             "stages": dict(self.stages),
             "warnings": list(self.warnings),
@@ -342,6 +347,15 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # WAL keeps readers from blocking the writer; the index is rebuildable, so
+    # NORMAL synchronous mode is an acceptable trade-off. Both are best-effort:
+    # network filesystems may refuse WAL and fall back to the rollback journal.
+    try:
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() == "wal":
+            conn.execute("PRAGMA synchronous = NORMAL")
+    except sqlite3.DatabaseError:
+        pass
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     row = conn.execute("SELECT value FROM meta WHERE key = 'index_version'").fetchone()
     previous = row["value"] if row is not None else None
@@ -486,7 +500,10 @@ def _under_any(path: str, roots: Sequence[str]) -> bool:
 
 
 def _load_embedding_cache(
-    conn: sqlite3.Connection, model: str, chunk_hashes: Sequence[str]
+    conn: sqlite3.Connection,
+    model: str,
+    chunk_hashes: Sequence[str],
+    used_at: str | None = None,
 ) -> dict[str, list[float]]:
     unique = list(dict.fromkeys(chunk_hashes))
     cached: dict[str, list[float]] = {}
@@ -497,11 +514,19 @@ def _load_embedding_cache(
             "SELECT chunk_hash, embedding FROM embedding_cache "
             f"WHERE model = ? AND chunk_hash IN ({placeholders})",
             (model, *batch),
-        )
+        ).fetchall()
         for row in rows:
             vector = _decode_vector(row["embedding"])
             if vector:
                 cached[str(row["chunk_hash"])] = vector
+        if used_at is not None and rows:
+            found = [str(row["chunk_hash"]) for row in rows]
+            placeholders = ",".join("?" for _ in found)
+            conn.execute(
+                "UPDATE embedding_cache SET last_used = ? "
+                f"WHERE model = ? AND chunk_hash IN ({placeholders})",
+                (used_at, model, *found),
+            )
     return cached
 
 
@@ -531,21 +556,43 @@ def _evict_embedding_cache(
     conn: sqlite3.Connection,
     model: str,
     max_rows: int,
-) -> int:
+    max_age_days: int = 0,
+) -> tuple[int, int]:
+    """Drop expired cache rows, then enforce the row cap; return (evicted, expired)."""
+    expired = 0
+    if max_age_days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat(
+            timespec="seconds"
+        )
+        cursor = conn.execute(
+            "DELETE FROM embedding_cache WHERE model = ? AND last_used < ?",
+            (model, cutoff),
+        )
+        expired = max(0, int(cursor.rowcount))
     if max_rows <= 0:
-        return 0
+        return 0, expired
     total = int(
         conn.execute("SELECT COUNT(*) FROM embedding_cache WHERE model = ?", (model,)).fetchone()[0]
     )
     if total <= max_rows:
-        return 0
+        return 0, expired
     conn.execute(
         "DELETE FROM embedding_cache WHERE model = ? AND rowid NOT IN ("
         "SELECT rowid FROM embedding_cache WHERE model = ? "
         "ORDER BY last_used DESC, rowid DESC LIMIT ?)",
         (model, model, max_rows),
     )
-    return total - max_rows
+    return total - max_rows, expired
+
+
+def _optimize_index(conn: sqlite3.Connection) -> None:
+    """Compact the FTS5 index and refresh SQLite statistics."""
+    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+    conn.execute("ANALYZE")
+    conn.execute("PRAGMA optimize")
+    conn.commit()
+    with contextlib.suppress(sqlite3.DatabaseError):  # busy or non-WAL database
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -719,6 +766,8 @@ def build_index(
     content_ids: Mapping[str, int | None] | None = None,
     content_hashes: Mapping[str, str | None] | None = None,
     cache_max_rows: int = DEFAULT_CACHE_MAX_ROWS,
+    cache_max_age_days: int = 0,
+    optimize: bool = False,
 ) -> IndexStats:
     """Build lexical and semantic index stages; unchanged documents are skipped."""
     if not model:
@@ -731,6 +780,8 @@ def build_index(
         raise RagError("Budget invalide.")
     if cache_max_rows < 0:
         raise RagError("Limite du cache d'embeddings invalide.")
+    if cache_max_age_days < 0:
+        raise RagError("Duree de retention du cache d'embeddings invalide.")
 
     target = Path(db_path) if db_path is not None else index_path()
     warnings: list[str] = []
@@ -744,6 +795,7 @@ def build_index(
         _normalize_path(path): content_hash for path, content_hash in (content_hashes or {}).items()
     }
 
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     conn = _connect(target)
     try:
         meta = _read_meta(conn)
@@ -862,6 +914,7 @@ def build_index(
                 conn,
                 model,
                 [chunk_hash for item in pending for chunk_hash in item.chunk_hashes],
+                now,
             )
             flat: list[tuple[_PendingDocument, int, str, str]] = []
             for item in pending:
@@ -940,10 +993,10 @@ def build_index(
         if semantic_skipped:
             semantic_status = "partial" if embedded_total else "skipped"
 
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         written = False
         lexical_chunks = 0
         cache_evicted = 0
+        cache_expired = 0
         with conn:
             if reset:
                 conn.execute("DELETE FROM chunks_fts")
@@ -1011,7 +1064,9 @@ def build_index(
                     )
             for chunk_hash, vector in cache_updates.items():
                 _store_embedding_cache(conn, model, chunk_hash, vector, now)
-            cache_evicted = _evict_embedding_cache(conn, model, cache_max_rows)
+            cache_evicted, cache_expired = _evict_embedding_cache(
+                conn, model, cache_max_rows, cache_max_age_days
+            )
             _set_meta(conn, "index_version", INDEX_VERSION)
             _set_meta(conn, "vector_format", VECTOR_FORMAT)
             _set_meta(conn, "embed_model", model)
@@ -1048,6 +1103,11 @@ def build_index(
                 },
             )
 
+        optimized = False
+        if optimize:
+            _optimize_index(conn)
+            optimized = True
+
         chunks_total = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
         embedded_chunks = int(
             conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
@@ -1074,6 +1134,8 @@ def build_index(
         semantic_skipped=semantic_skipped,
         semantic_skipped_chunks=max(0, chunks_total - embedded_chunks),
         cache_evicted=cache_evicted,
+        cache_expired=cache_expired,
+        optimized=optimized,
         coverage=coverage,
         stages=stages,
         warnings=warnings,
