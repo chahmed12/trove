@@ -44,8 +44,8 @@ with human-in-the-loop safety.
 ## Install
 
 ```bash
-# zero-install run (once published)
-uvx trove --help
+# zero-install run (once published; PyPI distribution is trove-local)
+uvx --from trove-local trove --help
 
 # or from source
 git clone https://github.com/chahmed12/trove

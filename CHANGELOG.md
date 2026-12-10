@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-10
+
+### Changed
+- PyPI distribution renamed to `trove-local` because `trove` is owned by the
+  OpenStack project. The CLI command and import package remain `trove`.
+
 ## [1.1.0] - 2026-12-10
 
 ### Added
@@ -170,6 +176,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Python 3.10 support: `tomllib` (3.11+) now has a `tomli` fallback so the
   CI matrix for 3.10 no longer fails on import.
 
-[Unreleased]: https://github.com/chahmed12/trove/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/chahmed12/trove/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/chahmed12/trove/releases/tag/v1.1.1
 [1.1.0]: https://github.com/chahmed12/trove/releases/tag/v1.1.0
 [1.0.0]: https://github.com/chahmed12/trove/releases/tag/v1.0.0
