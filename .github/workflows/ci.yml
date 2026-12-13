@@ -54,7 +54,7 @@ jobs:
             python: "3.10"
           - os: windows-latest
             python: "3.12"
-          - os: macos-latest
+          - os: macos-14
             python: "3.12"
 
     steps:
